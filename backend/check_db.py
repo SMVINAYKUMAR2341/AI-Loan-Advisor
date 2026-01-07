@@ -16,7 +16,7 @@ async def check_tables():
         tables = [row[0] for row in result.fetchall()]
         print("Tables in database:", tables)
         
-        # Check all required tables
+        # Check all required tables (all from models.py)
         required = [
             'users', 
             'loan_applications', 
@@ -24,7 +24,11 @@ async def check_tables():
             'officer_reviews',
             'kyc_documents',
             'repayments',
-            'audit_logs'
+            'bank_account_details',
+            'loan_agreements',
+            'kyc_status_tracking',
+            'audit_logs',
+            'user_sessions'
         ]
         print("\nTable Status:")
         for table in required:
