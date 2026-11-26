@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import type { ComponentType, InputHTMLAttributes, ReactNode } from "react";
 import { API_BASE_URL } from "../services/api";
 import { useNavigate } from "react-router-dom";
@@ -119,6 +119,16 @@ const authFetch = (path: string, init: RequestInit = {}) =>
             ...(init.headers || {}),
         },
     });
+
+/** A random UUID (v4) for the Idempotency-Key header. crypto.randomUUID exists only in secure contexts (HTTPS, localhost). */
+const newIdempotencyKey = (): string => {
+    if (typeof crypto.randomUUID === 'function') return crypto.randomUUID();
+    const bytes = crypto.getRandomValues(new Uint8Array(16));
+    bytes[6] = (bytes[6] & 0x0f) | 0x40; // version 4
+    bytes[8] = (bytes[8] & 0x3f) | 0x80; // RFC 4122 variant
+    const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+};
 
 const errorDetail = async (res: Response, fallback: string) => {
     const body = await res.json().catch(() => ({}));
@@ -256,6 +266,12 @@ export default function Dashboard() {
     const [loanFormData, setLoanFormData] = useState(INITIAL_LOAN_FORM);
     const [advisorResult, setAdvisorResult] = useState<LoanAdvisorResult | null>(null);
     const [isSubmitting, setIsSubmitting] = useState(false);
+    // Synchronous guard: isSubmitting only takes effect after a re-render, so a second
+    // click or Enter in the same frame would otherwise send a second request.
+    const loanSubmitInFlight = useRef(false);
+    // Idempotency-Key of the current submission attempt: kept for a retry after a
+    // network error, cleared after a response or a form change.
+    const loanSubmitKey = useRef<string | null>(null);
     const [formError, setFormError] = useState('');
     const [showCoApplicant, setShowCoApplicant] = useState(false);
     const [qrCodeUrl, setQrCodeUrl] = useState<string | null>(null);
@@ -507,25 +523,34 @@ export default function Dashboard() {
         }
         setLoanFormData(prev => ({ ...prev, [field]: value }));
         setFormError('');
+        // Changed details make a new submission attempt with a new key.
+        loanSubmitKey.current = null;
     };
 
     const handleLoanSubmit = async () => {
-        const f = loanFormData;
-        if (!f.age || parseInt(f.age) < 18) return setFormError('Please enter a valid age (18+)');
-        if (!f.monthly_income || parseFloat(f.monthly_income) <= 0) return setFormError('Please enter your monthly income');
-        if (!f.loan_amount || parseFloat(f.loan_amount) <= 0) return setFormError('Please enter the loan amount');
-        if (!f.cibil_score) return setFormError('Please enter your CIBIL score');
-        const cibilScore = parseInt(f.cibil_score);
-        if (isNaN(cibilScore) || cibilScore < 300 || cibilScore > 900) return setFormError('CIBIL score must be between 300 and 900');
-
-        setIsSubmitting(true);
-        setFormError('');
-        setAdvisorResult(null);
-        setKycStatus(null);
-
+        if (loanSubmitInFlight.current) return;
+        loanSubmitInFlight.current = true;
         try {
+            const f = loanFormData;
+            if (!f.age || parseInt(f.age) < 18) return setFormError('Please enter a valid age (18+)');
+            if (!f.monthly_income || parseFloat(f.monthly_income) <= 0) return setFormError('Please enter your monthly income');
+            if (!f.loan_amount || parseFloat(f.loan_amount) <= 0) return setFormError('Please enter the loan amount');
+            if (!f.cibil_score) return setFormError('Please enter your CIBIL score');
+            const cibilScore = parseInt(f.cibil_score);
+            if (isNaN(cibilScore) || cibilScore < 300 || cibilScore > 900) return setFormError('CIBIL score must be between 300 and 900');
+
+            setIsSubmitting(true);
+            setFormError('');
+            setAdvisorResult(null);
+            setKycStatus(null);
+
+            // One key per submission attempt. When fetch fails without a response the key is
+            // kept, so the retry returns the application the first request may have created.
+            const idempotencyKey = loanSubmitKey.current ?? newIdempotencyKey();
+            loanSubmitKey.current = idempotencyKey;
             const res = await authFetch('/loan-application', {
                 method: 'POST',
+                headers: { 'Idempotency-Key': idempotencyKey },
                 body: JSON.stringify({
                     gender: f.gender,
                     age: parseInt(f.age),
@@ -550,10 +575,12 @@ export default function Dashboard() {
                 })
             });
             if (!res.ok) {
+                loanSubmitKey.current = null; // answered: the next submission is a new attempt
                 if (res.status === 401) throw new Error('Session expired. Please log in again.');
                 throw new Error(await errorDetail(res, 'Loan analysis failed'));
             }
             const result = await res.json();
+            loanSubmitKey.current = null; // the application exists: the next submission is a new attempt
             // Normalise every numeric field so the results page never calls toFixed/toLocaleString on undefined
             const income = parseFloat(f.monthly_income);
             const emi = num(result.emi);
@@ -584,6 +611,7 @@ export default function Dashboard() {
         } catch (error) {
             setFormError((error as Error).message || 'Unable to analyze loan. Please try again.');
         } finally {
+            loanSubmitInFlight.current = false;
             setIsSubmitting(false);
         }
     };
@@ -2124,6 +2152,7 @@ export default function Dashboard() {
 
                     {/* Submit Button */}
                     <button
+                        type="button"
                         onClick={handleLoanSubmit}
                         disabled={isSubmitting}
                         className="w-full py-4 bg-gradient-to-r from-purple-500 to-blue-500 hover:from-purple-600 hover:to-blue-600 disabled:opacity-50 disabled:cursor-not-allowed rounded-xl text-white font-semibold text-lg transition-all flex items-center justify-center gap-2"

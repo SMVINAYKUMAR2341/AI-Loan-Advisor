@@ -1275,7 +1275,8 @@ class LoanAdvisor:
         
         return df
     
-    def _get_next_steps(self, decision: str) -> List[str]:
+    @staticmethod
+    def _get_next_steps(decision: str) -> List[str]:
         """Get formal next steps based on decision (RBI compliant)"""
         if decision == "APPROVED":
             return [

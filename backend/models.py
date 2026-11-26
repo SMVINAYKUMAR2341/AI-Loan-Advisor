@@ -1,5 +1,5 @@
 import uuid
-from sqlalchemy import Column, String, Boolean, DateTime, Date, Text, Float, Integer, ForeignKey, func
+from sqlalchemy import Column, String, Boolean, DateTime, Date, Text, Float, Integer, ForeignKey, Index, func, text
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import relationship
 from database import Base
@@ -116,9 +116,25 @@ class LoanApplication(Base):
     Purpose: audit, retraining, explainability
     """
     __tablename__ = "loan_applications"
+    __table_args__ = (
+        # One application per customer and Idempotency-Key; rows without a key
+        # are not constrained. Existing databases get it from app.core.schema_patches.
+        Index(
+            "uq_loan_applications_user_idempotency_key",
+            "user_id",
+            "idempotency_key",
+            unique=True,
+            postgresql_where=text("idempotency_key IS NOT NULL"),
+        ),
+    )
     
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4, index=True)
     user_id = Column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=False, index=True)
+    
+    # Idempotency-Key of the submission attempt that created the application, and
+    # the SHA-256 of its request body (app.core.idempotency.request_fingerprint).
+    idempotency_key = Column(String(100), nullable=True)
+    idempotency_fingerprint = Column(String(64), nullable=True)
     
     # ML Features - JSONB for exact model input preservation
     features_json = Column(JSONB, nullable=False)
