@@ -71,7 +71,7 @@ export default function Dashboard() {
         setStats(statsData);
         setApplications(appsData.slice(0, 5)); // Top 5
         setNotifications(notifsData.slice(0, 5)); // Top 5
-        setRepayments(repaymentsData.slice(0, 5)); // Top 5
+        setRepayments(repaymentsData.filter((r) => r.status === 'PAID').slice(0, 5)); // Latest 5 paid EMIs
       } catch (error) {
         console.error('Failed to fetch admin data:', error);
       }
