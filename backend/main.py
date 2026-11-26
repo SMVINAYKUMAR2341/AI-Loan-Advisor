@@ -18,6 +18,12 @@ from datetime import datetime, timedelta, date, timezone
 from pydantic import BaseModel
 from typing import Optional, List, Dict, Any
 from uuid import UUID
+from app.core.settings import get_settings
+
+# Build Settings before any other backend module, so a missing or invalid value
+# stops startup with one ConfigError that lists every problem.
+settings = get_settings()
+
 import models
 import schemas
 import database
@@ -31,20 +37,8 @@ logger = logging.getLogger(__name__)
 
 app = FastAPI(title="Loan Advisor API", version="1.0.0")
 
-def _get_env_int(name: str, default: int, min_value: int = 1) -> int:
-    try:
-        return max(min_value, int(os.getenv(name, str(default))))
-    except (TypeError, ValueError):
-        return default
-
-def _get_env_float(name: str, default: float, min_value: float = 0.1) -> float:
-    try:
-        return max(min_value, float(os.getenv(name, str(default))))
-    except (TypeError, ValueError):
-        return default
-
-PREDICTION_MAX_CONCURRENCY = _get_env_int("PREDICTION_MAX_CONCURRENCY", 100)
-PREDICTION_QUEUE_TIMEOUT_SECONDS = _get_env_float("PREDICTION_QUEUE_TIMEOUT_SECONDS", 2.0)
+PREDICTION_MAX_CONCURRENCY = settings.prediction_max_concurrency
+PREDICTION_QUEUE_TIMEOUT_SECONDS = settings.prediction_queue_timeout_seconds
 prediction_semaphore = asyncio.Semaphore(PREDICTION_MAX_CONCURRENCY)
 
 async def run_prediction_with_backpressure(operation, *args, **kwargs):
@@ -88,19 +82,12 @@ class LoanPredictionResponse(BaseModel):
     decision_factors: List[Dict[str, str]]
     recommendation: str
 
-# Configure CORS
+# Configure CORS: CORS_ORIGINS and CORS_ORIGIN_REGEX default to the local portals
+# (8080, 8081, 5173), the Vercel deployment, and any Render or Vercel app.
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:8080",
-        "http://127.0.0.1:8080",
-        "http://localhost:8081",
-        "http://127.0.0.1:8081",
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-        "https://ai-loan-advisor-three.vercel.app",
-    ],
-    allow_origin_regex=r"https://.*\.onrender\.com|https://.*\.vercel\.app", # Allow Render and ANY Vercel app
+    allow_origins=list(settings.cors_origins),
+    allow_origin_regex=settings.cors_origin_regex,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -175,8 +162,7 @@ async def generic_exception_handler(request: Request, exc: Exception):
     traceback.print_exc()
     
     # In development, show the real error. In production, use generic message
-    import os
-    is_dev = os.getenv("ENVIRONMENT", "development") == "development"
+    is_dev = settings.environment == "development"
     
     origin = request.headers.get("origin", "*")
     return JSONResponse(
@@ -3134,9 +3120,9 @@ async def upload_document(
         import cloudinary.uploader
         import io as _io
         cloudinary.config(
-            cloud_name=os.getenv("CLOUDINARY_CLOUD_NAME"),
-            api_key=os.getenv("CLOUDINARY_API_KEY"),
-            api_secret=os.getenv("CLOUDINARY_API_SECRET"),
+            cloud_name=settings.cloudinary_cloud_name,
+            api_key=settings.cloudinary_api_key,
+            api_secret=settings.cloudinary_api_secret,
         )
 
         # Start a transaction

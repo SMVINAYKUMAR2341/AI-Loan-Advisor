@@ -5,10 +5,11 @@ Using real free-tier services with unlimited test mode access
 import httpx
 import base64
 from typing import Dict, Any, Optional
-import os
 from datetime import datetime
 import random
 import string
+
+from app.core.settings import get_settings
 
 # =====================================================
 # DOCUMENT VALIDATION - OCR.space (Free API)
@@ -19,7 +20,9 @@ async def validate_document_with_ocr(file_path: str) -> Dict[str, Any]:
     Validate document using OCR.space free API (25,000 requests/month)
     Extracts text from ID documents for verification
     """
-    OCR_API_KEY = os.getenv("OCR_SPACE_API_KEY", "K87899142388957")  # Free API key
+    # The OCR.space client and this key literal are removed with the local OCR
+    # pipeline (Phase 4); until then the key can be overridden in Settings.
+    OCR_API_KEY = get_settings().ocr_space_api_key or "K87899142388957"  # Free API key
     
     try:
         async with httpx.AsyncClient(timeout=30.0) as client:
@@ -130,9 +133,11 @@ async def initiate_payment_razorpay(
     Initiate payment using Razorpay Test Mode (Unlimited free transactions)
     Returns payment link that can be tested with test cards
     """
-    # Razorpay Test Mode credentials (public test keys)
-    RAZORPAY_KEY_ID = os.getenv("RAZORPAY_KEY_ID", "rzp_test_1234567890")
-    RAZORPAY_KEY_SECRET = os.getenv("RAZORPAY_SECRET", "test_secret_key")
+    # Razorpay keys come only from Settings (RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET);
+    # there are no credential defaults in source.
+    settings = get_settings()
+    RAZORPAY_KEY_ID = settings.razorpay_key_id or ""
+    RAZORPAY_KEY_SECRET = settings.razorpay_key_secret or ""
     
     try:
         # Convert amount to paise (Razorpay uses smallest currency unit)
@@ -215,7 +220,8 @@ async def initiate_payment_stripe(
     """
     Initiate payment using Stripe Test Mode (Unlimited free transactions)
     """
-    STRIPE_SECRET_KEY = os.getenv("STRIPE_SECRET_KEY", "sk_test_fake_key")
+    # The Stripe key comes only from Settings; there is no credential default in source.
+    STRIPE_SECRET_KEY = get_settings().stripe_secret_key or ""
     
     try:
         async with httpx.AsyncClient(timeout=30.0) as client:
