@@ -2450,12 +2450,12 @@ async def get_my_applications(
 
 @app.get("/applications", response_model=List[schemas.ApplicationListItem])
 async def get_all_applications(
-    current_user: models.User = Depends(auth.require_officer),
+    current_admin: models.AdminUser = Depends(auth.get_current_admin),
     db: AsyncSession = Depends(database.get_db)
 ):
     """
     Get all loan applications (for bank officers).
-    Role: bank_officer only
+    Role: admin token from /admin/login only
     """
     query = select(models.LoanApplication).order_by(
         models.LoanApplication.created_at.desc()
@@ -2525,8 +2525,8 @@ async def get_application_detail(
     if not application:
         raise HTTPException(status_code=404, detail="Application not found")
     
-    # Access control
-    if current_user.role == "customer" and application.user_id != current_user.id:
+    # Access control: every users row is a customer; admins use /admin endpoints.
+    if application.user_id != current_user.id:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You can only view your own applications"
@@ -2584,7 +2584,7 @@ async def get_application_detail(
 
 @app.get("/admin/reports/stats", response_model=schemas.AdminDashboardStats)
 async def get_admin_reports(
-    current_user: models.AdminUser = Depends(auth.require_admin),
+    current_admin: models.AdminUser = Depends(auth.get_current_admin),
     db: AsyncSession = Depends(database.get_db)
 ):
     """
@@ -2964,8 +2964,8 @@ async def get_emi_schedule(
     if not application:
         raise HTTPException(status_code=404, detail="Application not found")
     
-    # Access control
-    if current_user.role == "customer" and application.user_id != current_user.id:
+    # Access control: every users row is a customer; admins use /admin endpoints.
+    if application.user_id != current_user.id:
         raise HTTPException(status_code=403, detail="Access denied")
     
     # Get prediction
@@ -3309,7 +3309,8 @@ async def get_documents(
     if not application:
         raise HTTPException(status_code=404, detail="Application not found")
     
-    if current_user.role == "customer" and application.user_id != current_user.id:
+    # Every users row is a customer; admins use /admin endpoints.
+    if application.user_id != current_user.id:
         raise HTTPException(status_code=403, detail="Access denied")
     
     # Get documents
@@ -3327,10 +3328,10 @@ async def get_documents(
 async def verify_document(
     document_id: str,
     verification: schemas.KYCVerifyRequest,
-    current_user: models.User = Depends(auth.require_officer),
+    current_admin: models.AdminUser = Depends(auth.get_current_admin),
     db: AsyncSession = Depends(database.get_db)
 ):
-    """Officer verification of document"""
+    """Officer verification of document (admin token only)"""
     from uuid import UUID as PyUUID
     
     try:
@@ -3347,18 +3348,21 @@ async def verify_document(
     
     document.verification_status = verification.status
     document.verification_notes = verification.notes
-    document.verified_by = current_user.id
+    # TODO(5.1): kyc_documents.verified_by still references users.id, so the
+    # admin id would fail the commit. Set it once 5.1 retargets the column:
+    # document.verified_by = current_admin.id
     document.verified_at = datetime.now()
     
-    # Log audit
-    action = models.AuditAction.DOCUMENT_VERIFIED if verification.status == "VERIFIED" else models.AuditAction.DOCUMENT_REJECTED
-    await log_audit(
-        db, current_user.id,
-        action,
-        "kyc_document",
-        document.id,
-        f"{verification.status}: {document.document_type}"
-    )
+    # TODO(5.1): audit_logs.user_id still references users.id, so an admin id
+    # would fail the commit. Re-enable once log_audit accepts admin actors:
+    # action = models.AuditAction.DOCUMENT_VERIFIED if verification.status == "VERIFIED" else models.AuditAction.DOCUMENT_REJECTED
+    # await log_audit(
+    #     db, current_admin.id,
+    #     action,
+    #     "kyc_document",
+    #     document.id,
+    #     f"{verification.status}: {document.document_type}"
+    # )
     
     await db.commit()
     await db.refresh(document)
@@ -4705,15 +4709,12 @@ async def download_loan_agreement(
 @app.get("/admin/applications/{application_id}/agreement/download")
 async def admin_download_loan_agreement(
     application_id: str,
-    current_user: models.User = Depends(auth.get_current_user),
+    current_admin: models.AdminUser = Depends(auth.get_current_admin),
     db: AsyncSession = Depends(database.get_db)
 ):
     """
     Admin endpoint to download a professional Loan Agreement PDF.
     """
-    if current_user.role not in ["admin", "bank_officer"]:
-        raise HTTPException(status_code=403, detail="Unauthorized")
-        
     # Get application and user
     from sqlalchemy.orm import selectinload
     query = select(models.LoanApplication).options(
@@ -4745,37 +4746,58 @@ async def admin_download_loan_agreement(
 @app.get("/admin/bank-details", response_model=List[schemas.AdminBankDetailsResponse])
 async def get_admin_bank_details(
     db: AsyncSession = Depends(database.get_db),
-    current_user: models.User = Depends(auth.get_current_user)
+    current_admin: models.AdminUser = Depends(auth.get_current_admin)
 ):
     """
-    Get all admin bank details. Available to all authenticated users (for payments).
+    Get all active admin bank details. Admin only; customers use
+    GET /lender/repayment-account.
     """
     query = select(models.AdminBankDetails).where(models.AdminBankDetails.is_active == True)
     result = await db.execute(query)
     return result.scalars().all()
 
-@app.post("/admin/bank-details", response_model=schemas.AdminBankDetailsResponse)
-async def create_admin_bank_details(
-    bank_data: schemas.AdminBankDetailsCreate,
+@app.get("/lender/repayment-account", response_model=schemas.LenderRepaymentAccountResponse)
+async def get_lender_repayment_account(
     db: AsyncSession = Depends(database.get_db),
     current_user: models.User = Depends(auth.get_current_user)
 ):
     """
+    The lender bank account a customer repays into: the most recently created
+    active admin_bank_details row, with only its bank fields. 404 when none is set.
+    """
+    query = (
+        select(models.AdminBankDetails)
+        .where(models.AdminBankDetails.is_active == True)
+        .order_by(models.AdminBankDetails.created_at.desc())
+        .limit(1)
+    )
+    result = await db.execute(query)
+    bank = result.scalars().first()
+    if bank is None:
+        raise HTTPException(status_code=404, detail="No repayment account is configured")
+    return bank
+
+@app.post("/admin/bank-details", response_model=schemas.AdminBankDetailsResponse)
+async def create_admin_bank_details(
+    bank_data: schemas.AdminBankDetailsCreate,
+    db: AsyncSession = Depends(database.get_db),
+    current_admin: models.AdminUser = Depends(auth.get_current_admin)
+):
+    """
     Create new admin bank details. Admin only.
     """
-    if current_user.role != "admin" and current_user.role != "bank_officer":
-        raise HTTPException(status_code=403, detail="Only admins can manage bank details")
-        
     new_bank = models.AdminBankDetails(**bank_data.model_dump())
     db.add(new_bank)
     
-    await log_audit(
-        db, current_user.id,
-        models.AuditAction.ADMIN_BANK_ADDED,
-        entity_type="admin_bank",
-        description=f"Added admin bank: {bank_data.bank_name}",
-        extra_data={"bank_name": bank_data.bank_name}
-    )
+    # TODO(5.1): audit_logs.user_id still references users.id, so an admin id
+    # would fail the commit. Re-enable once log_audit accepts admin actors:
+    # await log_audit(
+    #     db, current_admin.id,
+    #     models.AuditAction.ADMIN_BANK_ADDED,
+    #     entity_type="admin_bank",
+    #     description=f"Added admin bank: {bank_data.bank_name}",
+    #     metadata={"bank_name": bank_data.bank_name}
+    # )
     
     await db.commit()
     await db.refresh(new_bank)
@@ -4786,14 +4808,11 @@ async def update_admin_bank_details(
     bank_id: str,
     bank_data: schemas.AdminBankDetailsCreate,
     db: AsyncSession = Depends(database.get_db),
-    current_user: models.User = Depends(auth.get_current_user)
+    current_admin: models.AdminUser = Depends(auth.get_current_admin)
 ):
     """
     Update admin bank details. Admin only.
     """
-    if current_user.role != "admin" and current_user.role != "bank_officer":
-        raise HTTPException(status_code=403, detail="Only admins can manage bank details")
-        
     query = select(models.AdminBankDetails).where(models.AdminBankDetails.id == bank_id)
     result = await db.execute(query)
     bank = result.scalars().first()
@@ -4804,13 +4823,15 @@ async def update_admin_bank_details(
     for field, value in bank_data.model_dump().items():
         setattr(bank, field, value)
         
-    await log_audit(
-        db, current_user.id,
-        models.AuditAction.ADMIN_BANK_UPDATED,
-        entity_type="admin_bank",
-        entity_id=bank.id,
-        description=f"Updated admin bank: {bank.bank_name}"
-    )
+    # TODO(5.1): audit_logs.user_id still references users.id, so an admin id
+    # would fail the commit. Re-enable once log_audit accepts admin actors:
+    # await log_audit(
+    #     db, current_admin.id,
+    #     models.AuditAction.ADMIN_BANK_UPDATED,
+    #     entity_type="admin_bank",
+    #     entity_id=bank.id,
+    #     description=f"Updated admin bank: {bank.bank_name}"
+    # )
     
     await db.commit()
     await db.refresh(bank)

@@ -3,7 +3,8 @@ Authentication Module with JWT Support
 ======================================
 - Password hashing with bcrypt
 - JWT token creation and verification
-- Role-based access control (customer, bank_officer)
+- Two token roles: customer tokens resolve to `users` rows, admin tokens
+  (issued by /admin/login with user_type "admin") resolve to `admin_users` rows
 """
 
 from datetime import datetime, timedelta
@@ -37,6 +38,18 @@ pwd_context = CryptContext(schemes=["pbkdf2_sha256"], deprecated="auto")
 
 # OAuth2 scheme for token extraction from headers
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="login")
+
+# The `user_type` claim tells the two token roles apart: /admin/login sets
+# "admin", customer tokens carry no user_type (or "customer").
+ADMIN_TOKEN_TYPE = "admin"
+CUSTOMER_TOKEN_TYPES = (None, "customer")
+
+
+def _wrong_role(detail: str) -> HTTPException:
+    """403 FORBIDDEN_ROLE for a valid token used on an endpoint of the other role."""
+    exc = HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=detail)
+    exc.error_code = "FORBIDDEN_ROLE"  # returned by the HTTPException handler in main.py
+    return exc
 
 
 # =============================================================================
@@ -121,10 +134,11 @@ async def get_current_user(
     db: AsyncSession = Depends(get_db)
 ):
     """
-    FastAPI dependency to get the current authenticated user.
+    FastAPI dependency to get the current authenticated customer.
     
     Raises:
         HTTPException 401 if token is invalid or user not found
+        HTTPException 403 FORBIDDEN_ROLE for an admin token
     """
     import models  # Import here to avoid circular imports
     
@@ -138,6 +152,10 @@ async def get_current_user(
     payload = verify_token(token)
     if payload is None:
         raise credentials_exception
+    
+    # Admin tokens are never accepted as customer logins.
+    if payload.get("user_type") not in CUSTOMER_TOKEN_TYPES:
+        raise _wrong_role("This endpoint requires a customer login")
     
     user_id: str = payload.get("user_id")
     if user_id is None:
@@ -186,9 +204,12 @@ def require_role(allowed_roles: List[str]):
     """
     Factory function to create a role-checking dependency.
     
+    Checks `users.role` of a customer token. Admin-only endpoints use
+    `get_current_admin` or `require_admin()` instead, never a users role.
+    
     Usage:
-        @app.get("/admin-only")
-        async def admin_endpoint(user = Depends(require_role(["bank_officer"]))):
+        @app.get("/customer-only")
+        async def customer_endpoint(user = Depends(require_role(["customer"]))):
             ...
     
     Args:
@@ -208,10 +229,9 @@ def require_role(allowed_roles: List[str]):
     return role_checker
 
 
-# Role shortcuts for common use cases
+# Role shortcuts for common use cases. Officers are admin_users rows, so there is
+# no users-table officer shortcut; use get_current_admin for admin endpoints.
 require_customer = require_role(["customer"])
-require_officer = require_role(["bank_officer"])
-require_any_authenticated = require_role(["customer", "bank_officer"])
 
 
 # =============================================================================
@@ -245,12 +265,16 @@ async def get_current_admin(
 ):
     """
     FastAPI dependency to get the current authenticated ADMIN user.
-    Checks the admin_users table (separate from customers).
+    Accepts only tokens issued by /admin/login (user_type "admin") and
+    resolves them to an active admin_users row; there is no fallback to the
+    customer users table.
     
     Raises:
         HTTPException 401 if token is invalid or admin not found
+        HTTPException 403 FORBIDDEN_ROLE for a customer token
     """
     import models
+    from uuid import UUID as PyUUID
     
     credentials_exception = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
@@ -263,46 +287,35 @@ async def get_current_admin(
     if payload is None:
         raise credentials_exception
     
-    # Check if this is an admin token
-    user_type = payload.get("user_type", "customer")
-    user_id: str = payload.get("user_id") or payload.get("admin_id")
+    user_type = payload.get("user_type")
+    if user_type in CUSTOMER_TOKEN_TYPES:
+        raise _wrong_role("This endpoint requires an admin login")
+    if user_type != ADMIN_TOKEN_TYPE:
+        raise credentials_exception
     
+    user_id = payload.get("user_id") or payload.get("admin_id")
     if user_id is None:
         raise credentials_exception
     
     try:
-        from uuid import UUID as PyUUID
-        uuid_obj = PyUUID(user_id)
-        
-        # First try admin_users table
-        if user_type == "admin":
-            query = select(models.AdminUser).where(models.AdminUser.id == uuid_obj)
-            result = await db.execute(query)
-            admin = result.scalars().first()
-            
-            if admin and admin.is_active:
-                return admin
-        
-        # Fallback: Check users table with bank_officer role (backwards compatibility)
-        query = select(models.User).where(
-            models.User.id == uuid_obj,
-            models.User.role == "bank_officer"
-        )
-        result = await db.execute(query)
-        user = result.scalars().first()
-        
-        if user and user.is_active:
-            return user
-        
-        raise credentials_exception
-        
+        uuid_obj = PyUUID(str(user_id))
     except ValueError:
         raise credentials_exception
+    
+    query = select(models.AdminUser).where(models.AdminUser.id == uuid_obj)
+    result = await db.execute(query)
+    admin = result.scalars().first()
+    
+    if admin is None or not admin.is_active:
+        raise credentials_exception
+    
+    return admin
 
 
 def require_admin():
     """
     Dependency to require admin authentication from admin_users table.
+    Call it: Depends(require_admin()).
     """
     async def admin_checker(admin = Depends(get_current_admin)):
         return admin
@@ -313,13 +326,6 @@ async def get_current_review_officer(
     current_admin = Depends(get_current_admin),
 ):
     """Return the authenticated AdminUser allowed to make loan decisions."""
-    import models
-
-    if not isinstance(current_admin, models.AdminUser):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="An active bank officer account is required for loan reviews",
-        )
     if not current_admin.can_approve_loans:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,

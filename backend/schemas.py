@@ -667,6 +667,17 @@ class AdminBankDetailsResponse(BaseModel):
     class Config:
         from_attributes = True
 
+class LenderRepaymentAccountResponse(BaseModel):
+    """The lender account a customer repays into; no admin bookkeeping fields."""
+    bank_name: str
+    account_holder_name: str
+    account_number: str
+    ifsc_code: str
+    branch_name: Optional[str] = None
+
+    class Config:
+        from_attributes = True
+
 # =============================================================================
 # REPAYMENT SCHEMAS
 # =============================================================================
