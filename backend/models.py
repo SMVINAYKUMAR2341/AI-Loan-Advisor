@@ -747,6 +747,7 @@ class AuditAction:
     OFFICER_REVIEW_STARTED = "OFFICER_REVIEW_STARTED"
     OFFICER_REVIEW_COMPLETED = "OFFICER_REVIEW_COMPLETED"
     LOAN_STATUS_CHANGED = "LOAN_STATUS_CHANGED"  # a lifecycle_status move (app/lifecycle.py)
+    LOAN_DISBURSED = "LOAN_DISBURSED"  # the payout, its UTR and EMI schedule (app/disbursement.py)
     
     # =========================================================================
     # KYC & DOCUMENT EVENTS
@@ -795,7 +796,8 @@ class AuditAction:
         loan_actions = [
             "LOAN_APPLIED", "AI_DECISION_GENERATED", "LOAN_APPROVED",
             "LOAN_REJECTED", "LOAN_PENDING_REVIEW", "OFFICER_REVIEW_STARTED",
-            "OFFICER_REVIEW_COMPLETED", "LOAN_STATUS_CHANGED", "LIFECYCLE_BACKFILL_REPORT"
+            "OFFICER_REVIEW_COMPLETED", "LOAN_STATUS_CHANGED", "LIFECYCLE_BACKFILL_REPORT",
+            "LOAN_DISBURSED"
         ]
         kyc_actions = [
             "KYC_INITIATED", "DOCUMENT_UPLOADED", "DOCUMENT_VERIFIED",
@@ -838,14 +840,34 @@ class Disbursement(Base):
     Created when admin initiates disbursement for an approved loan.
     """
     __tablename__ = "disbursements"
+    __table_args__ = (
+        # At most one disbursement that is not FAILED per application (bugfix 2.39), the
+        # server-generated UTR and one disbursement per Idempotency-Key. Existing databases
+        # get the columns, these indexes and the UTR sequence from app.core.schema_patches.
+        Index(
+            "uq_disbursements_one_active",
+            "application_id",
+            unique=True,
+            postgresql_where=text("status IS DISTINCT FROM 'FAILED'"),
+        ),
+        Index("uq_disbursements_utr", "utr", unique=True),
+        Index(
+            "uq_disbursements_idempotency_key",
+            "idempotency_key",
+            unique=True,
+            postgresql_where=text("idempotency_key IS NOT NULL"),
+        ),
+    )
     
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4, index=True)
     application_id = Column(UUID(as_uuid=True), ForeignKey("loan_applications.id"), nullable=False, index=True)
     user_id = Column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=False, index=True)
     
-    # Transfer Details
+    # Transfer Details. amount is the amount paid out: the agreement's principal
+    # minus its processing fee (app/disbursement.py).
     amount = Column(Float, nullable=False)
-    transaction_ref = Column(String(100), nullable=True)  # Bank transaction reference
+    transaction_ref = Column(String(100), nullable=True)  # The admin's own reference for the transfer (external reference)
+    utr = Column(String(22), nullable=True)  # Server-generated UTR of the payout (app/disbursement.py)
     status = Column(String(30), default="PENDING", index=True)  # PENDING, PROCESSING, COMPLETED, FAILED
     
     # Bank Details (snapshot at time of disbursement)
@@ -859,6 +881,11 @@ class Disbursement(Base):
     # Admin who processed (admin_users, not users)
     processed_by = Column(UUID(as_uuid=True), ForeignKey("admin_users.id"), nullable=True)
     remarks = Column(Text, nullable=True)
+    
+    # Idempotency-Key of the payout request and the SHA-256 of the request
+    # (app.disbursement.request_fingerprint); a repeat returns this disbursement.
+    idempotency_key = Column(String(100), nullable=True)
+    idempotency_fingerprint = Column(String(64), nullable=True)
     
     # Timestamps
     created_at = Column(DateTime(timezone=True), server_default=func.now())
