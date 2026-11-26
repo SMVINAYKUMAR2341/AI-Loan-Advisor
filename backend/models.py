@@ -6,6 +6,7 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import declarative_base, relationship
 from database import Base
+from app.lifecycle import SUBMITTED as LIFECYCLE_SUBMITTED, sql_state_list
 
 
 class User(Base):
@@ -129,6 +130,12 @@ class LoanApplication(Base):
             unique=True,
             postgresql_where=text("idempotency_key IS NOT NULL"),
         ),
+        # The states of app/lifecycle.py. Existing databases get the lifecycle
+        # columns, their backfill, this CHECK and the index from app.core.schema_patches.
+        CheckConstraint(
+            f"lifecycle_status IN ({sql_state_list()})", name="ck_loan_applications_lifecycle_status"
+        ),
+        Index("ix_loan_applications_lifecycle_status", "lifecycle_status"),
     )
     
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4, index=True)
@@ -138,6 +145,13 @@ class LoanApplication(Base):
     # the SHA-256 of its request body (app.core.idempotency.request_fingerprint).
     idempotency_key = Column(String(100), nullable=True)
     idempotency_fingerprint = Column(String(64), nullable=True)
+    
+    # The application's stage (bugfix 2.1), changed only through app/lifecycle.py,
+    # which also appends each change to docs.lifecycle_events (LifecycleEvent).
+    lifecycle_status = Column(
+        String(20), nullable=False, default=LIFECYCLE_SUBMITTED, server_default=text("'SUBMITTED'")
+    )
+    lifecycle_updated_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
     
     # ML Features - JSONB for exact model input preservation
     features_json = Column(JSONB, nullable=False)
@@ -166,13 +180,17 @@ class LoanApplication(Base):
     # Relationships
     user = relationship("User", back_populates="loan_applications")
     prediction = relationship("LoanPrediction", back_populates="application", uselist=False)
-    officer_review = relationship("OfficerReview", back_populates="application", uselist=False)
+    # Append-only review history, oldest first (bugfix 2.4).
+    officer_reviews = relationship(
+        "OfficerReview", back_populates="application", order_by="OfficerReview.reviewed_at"
+    )
 
 
 class LoanPrediction(Base):
     """
     ML Output Snapshot - Stores exact model outputs.
-    IMMUTABLE after creation - no UPDATE allowed.
+    IMMUTABLE after creation: a trigger (app.core.schema_patches) rejects UPDATE,
+    DELETE and TRUNCATE. The application's stage is LoanApplication.lifecycle_status.
     """
     __tablename__ = "loan_predictions"
     
@@ -208,8 +226,10 @@ class LoanPrediction(Base):
 
 class OfficerReview(Base):
     """
-    Human Decision Log - Only for PENDING_REVIEW cases.
-    Stored separately from ML decisions for audit compliance.
+    Human Decision Log - Only for PENDING_REVIEW and DOCUMENTS_REQUIRED cases.
+    Stored separately from ML decisions for audit compliance. Append-only: each
+    decision or document request adds a row, and a trigger (app.core.schema_patches)
+    rejects UPDATE, DELETE and TRUNCATE. The latest row is the current review.
     """
     __tablename__ = "officer_reviews"
     
@@ -217,15 +237,15 @@ class OfficerReview(Base):
     application_id = Column(UUID(as_uuid=True), ForeignKey("loan_applications.id"), nullable=False, index=True)
     officer_id = Column(UUID(as_uuid=True), ForeignKey("admin_users.id"), nullable=False, index=True)
     
-    # Human decision (only for PENDING_REVIEW cases)
-    final_decision = Column(String(20), nullable=False)  # APPROVED, REJECTED
+    # Human decision (only for PENDING_REVIEW and DOCUMENTS_REQUIRED cases)
+    final_decision = Column(String(20), nullable=False)  # APPROVED, REJECTED, DOCUMENTS_REQUIRED
     justification = Column(Text, nullable=False)  # Required explanation for audit
     
     # Audit timestamp
     reviewed_at = Column(DateTime(timezone=True), server_default=func.now())
     
     # Relationships
-    application = relationship("LoanApplication", back_populates="officer_review")
+    application = relationship("LoanApplication", back_populates="officer_reviews")
     officer = relationship("AdminUser", back_populates="officer_reviews", foreign_keys=[officer_id])
 
 
@@ -586,6 +606,43 @@ class AuditEvent(DocsBase):
     hash = Column(CHAR(64), nullable=False)
 
 
+class LifecycleEvent(DocsBase):
+    """
+    History of ``loan_applications.lifecycle_status`` (``docs.lifecycle_events``),
+    written only by app/lifecycle.py in the transaction that changes the status:
+    one row per accepted move, the SUBMITTED row of each new application, and one
+    BACKFILL row per application that existed before the column. The timeline
+    endpoints read it. A trigger rejects UPDATE, DELETE and TRUNCATE.
+    """
+    __tablename__ = "lifecycle_events"
+    __table_args__ = (
+        UniqueConstraint("id", name="uq_lifecycle_events_id"),
+        CheckConstraint(
+            "actor_type IN ('customer', 'admin', 'system')", name="ck_lifecycle_events_actor_type"
+        ),
+        CheckConstraint("jsonb_typeof(payload) = 'object'", name="ck_lifecycle_events_payload_object"),
+        Index("ix_lifecycle_events_application", "application_id", "occurred_at", "seq"),
+    )
+
+    seq = Column(BigInteger, Identity(always=True), primary_key=True)
+    id = Column(UUID(as_uuid=True), nullable=False)
+    application_id = Column(UUID(as_uuid=True), nullable=False)
+    event_type = Column(String(40), nullable=False)  # OFFICER_DECISION, KYC_VERIFIED, BACKFILL, ...
+
+    # The move; from_status is null for the first event of an application.
+    from_status = Column(String(20), nullable=True)
+    to_status = Column(String(20), nullable=False)
+
+    # Who: a users id for "customer", an admin_users id for "admin", none for "system".
+    actor_type = Column(String(10), nullable=False)
+    actor_id = Column(UUID(as_uuid=True), nullable=True)
+    reason = Column(Text, nullable=True)
+    occurred_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+    # Details of the move, for example {"review_id": ..., "trigger": "document_verified"}.
+    payload = Column(JSONB, nullable=False, server_default=text("'{}'::jsonb"))
+
+
 class UserSession(Base):
     """
     Active Session Tracking - For security monitoring.
@@ -665,6 +722,7 @@ class AuditAction:
     LOAN_PENDING_REVIEW = "LOAN_PENDING_REVIEW"
     OFFICER_REVIEW_STARTED = "OFFICER_REVIEW_STARTED"
     OFFICER_REVIEW_COMPLETED = "OFFICER_REVIEW_COMPLETED"
+    LOAN_STATUS_CHANGED = "LOAN_STATUS_CHANGED"  # a lifecycle_status move (app/lifecycle.py)
     
     # =========================================================================
     # KYC & DOCUMENT EVENTS
@@ -713,7 +771,7 @@ class AuditAction:
         loan_actions = [
             "LOAN_APPLIED", "AI_DECISION_GENERATED", "LOAN_APPROVED",
             "LOAN_REJECTED", "LOAN_PENDING_REVIEW", "OFFICER_REVIEW_STARTED",
-            "OFFICER_REVIEW_COMPLETED"
+            "OFFICER_REVIEW_COMPLETED", "LOAN_STATUS_CHANGED", "LIFECYCLE_BACKFILL_REPORT"
         ]
         kyc_actions = [
             "KYC_INITIATED", "DOCUMENT_UPLOADED", "DOCUMENT_VERIFIED",

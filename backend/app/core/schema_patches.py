@@ -12,13 +12,19 @@ patch raises ``SchemaPatchError`` listing the rows, and startup stops.
 """
 
 import logging
+import uuid
+from collections import Counter, defaultdict
 from datetime import datetime, timezone
+from types import SimpleNamespace
 
-from sqlalchemy import text
+from sqlalchemy import insert, text
 from sqlalchemy.ext.asyncio import AsyncConnection
 
+import models
+from app import lifecycle
 from app.core.audit import append_audit_event
-from app.core.audit_chain import canonical_timestamp
+from app.core.audit_chain import canonical_timestamp, to_jsonable
+from app.core.settings import get_settings
 
 logger = logging.getLogger(__name__)
 
@@ -86,6 +92,19 @@ async def _trigger_exists(conn: AsyncConnection, table: str, trigger: str) -> bo
               AND NOT tgisinternal
         """),
         {"table": table, "trigger": trigger},
+    )
+    return result.first() is not None
+
+
+async def _constraint_exists(conn: AsyncConnection, table: str, constraint: str) -> bool:
+    result = await conn.execute(
+        text("""
+            SELECT 1
+            FROM pg_constraint
+            WHERE conrelid = to_regclass(CAST(:table AS text))
+              AND conname = :constraint
+        """),
+        {"table": table, "constraint": constraint},
     )
     return result.first() is not None
 
@@ -406,12 +425,336 @@ async def _copy_audit_logs_to_docs(conn: AsyncConnection) -> None:
     logger.info("Copied %d audit_logs rows into %s", len(rows), AUDIT_EVENTS_TABLE)
 
 
+LIFECYCLE_EVENTS_TABLE = "docs.lifecycle_events"
+
+# Must match models.LifecycleEvent.
+LIFECYCLE_EVENTS_DDL = """
+    CREATE TABLE IF NOT EXISTS docs.lifecycle_events (
+        seq bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+        id uuid NOT NULL,
+        application_id uuid NOT NULL,
+        event_type varchar(40) NOT NULL,
+        from_status varchar(20),
+        to_status varchar(20) NOT NULL,
+        actor_type varchar(10) NOT NULL,
+        actor_id uuid,
+        reason text,
+        occurred_at timestamptz NOT NULL DEFAULT now(),
+        payload jsonb NOT NULL DEFAULT '{}'::jsonb,
+        CONSTRAINT uq_lifecycle_events_id UNIQUE (id),
+        CONSTRAINT ck_lifecycle_events_actor_type CHECK (actor_type IN ('customer', 'admin', 'system')),
+        CONSTRAINT ck_lifecycle_events_payload_object CHECK (jsonb_typeof(payload) = 'object')
+    )
+"""
+
+LIFECYCLE_EVENTS_INDEXES = (
+    ("ix_lifecycle_events_application",
+     "CREATE INDEX IF NOT EXISTS ix_lifecycle_events_application "
+     "ON docs.lifecycle_events (application_id, occurred_at, seq)"),
+)
+
+LIFECYCLE_EVENTS_TRIGGERS = (
+    ("trg_lifecycle_events_append_only",
+     "CREATE TRIGGER trg_lifecycle_events_append_only "
+     "BEFORE UPDATE OR DELETE ON docs.lifecycle_events "
+     "FOR EACH ROW EXECUTE FUNCTION public.forbid_mutation()"),
+    ("trg_lifecycle_events_no_truncate",
+     "CREATE TRIGGER trg_lifecycle_events_no_truncate "
+     "BEFORE TRUNCATE ON docs.lifecycle_events "
+     "FOR EACH STATEMENT EXECUTE FUNCTION public.forbid_mutation()"),
+)
+
+
+async def _create_docs_lifecycle_events(conn: AsyncConnection) -> None:
+    """The append-only ``docs.lifecycle_events`` history of lifecycle_status (bugfix 2.1)."""
+    if not await _schema_exists(conn, "docs"):
+        await conn.execute(text("CREATE SCHEMA IF NOT EXISTS docs"))
+        logger.info("Created schema docs")
+    if not await _function_exists(conn, FORBID_MUTATION_SIGNATURE):
+        await conn.execute(text(FORBID_MUTATION_DDL))
+        logger.info("Created function %s", FORBID_MUTATION_SIGNATURE)
+    if not await _relation_exists(conn, LIFECYCLE_EVENTS_TABLE):
+        await conn.execute(text(LIFECYCLE_EVENTS_DDL))
+        logger.info("Created table %s", LIFECYCLE_EVENTS_TABLE)
+    for name, ddl in LIFECYCLE_EVENTS_INDEXES:
+        if not await _relation_exists(conn, f"docs.{name}"):
+            await conn.execute(text(ddl))
+            logger.info("Created index docs.%s", name)
+    for name, ddl in LIFECYCLE_EVENTS_TRIGGERS:
+        if not await _trigger_exists(conn, LIFECYCLE_EVENTS_TABLE, name):
+            await conn.execute(text(ddl))
+            logger.info("Created trigger %s on %s", name, LIFECYCLE_EVENTS_TABLE)
+
+
+LIFECYCLE_STATUS_CHECK = "ck_loan_applications_lifecycle_status"
+LIFECYCLE_STATUS_INDEX = "ix_loan_applications_lifecycle_status"
+
+# Today's fields of every application that has no lifecycle_status yet.
+LIFECYCLE_BACKFILL_FACTS_SQL = """
+    SELECT la.id,
+           lp.decision AS prediction_decision,
+           lp.ml_probability,
+           (SELECT r.final_decision
+              FROM officer_reviews AS r
+             WHERE r.application_id = la.id
+             ORDER BY r.reviewed_at DESC NULLS LAST, r.id DESC
+             LIMIT 1) AS review_decision,
+           EXISTS (SELECT 1 FROM bank_account_details AS b WHERE b.application_id = la.id)
+               AS has_bank_account,
+           (SELECT k.overall_status
+              FROM kyc_status_tracking AS k
+             WHERE k.application_id = la.id
+             LIMIT 1) AS kyc_overall_status,
+           EXISTS (SELECT 1 FROM loan_agreements AS a WHERE a.application_id = la.id) AS has_agreement,
+           (SELECT coalesce(a.status, 'PENDING')
+              FROM loan_agreements AS a
+             WHERE a.application_id = la.id
+             LIMIT 1) AS agreement_status,
+           EXISTS (
+               SELECT 1 FROM disbursements AS d
+                WHERE d.application_id = la.id AND d.status = 'COMPLETED'
+           ) AS has_completed_disbursement,
+           (SELECT count(DISTINCT r.emi_number) FILTER (WHERE r.payment_status = 'PAID')
+              FROM repayments AS r
+             WHERE r.application_id = la.id) AS emis_paid,
+           (SELECT count(DISTINCT r.emi_number)
+              FROM repayments AS r
+             WHERE r.application_id = la.id) AS emis_scheduled
+    FROM loan_applications AS la
+    LEFT JOIN loan_predictions AS lp ON lp.application_id = la.id
+    WHERE la.lifecycle_status IS NULL
+    ORDER BY la.created_at, la.id
+"""
+
+
+async def _backfill_lifecycle_status(conn: AsyncConnection) -> None:
+    """Set lifecycle_status once for applications that have none, by ``lifecycle.backfill_status``.
+
+    Each backfilled application gets a BACKFILL row in docs.lifecycle_events
+    with the fields the status came from, and one system audit event
+    LIFECYCLE_BACKFILL_REPORT lists the counts per status, the applications
+    whose decision came from the ML thresholds, and the anomalies (for example
+    an agreement signed before the documents were verified, which stays at
+    the earlier KYC status). Applications that already have a status are
+    never changed, so a later run finds nothing to do.
+    """
+    rows = list((await conn.execute(text(LIFECYCLE_BACKFILL_FACTS_SQL))).mappings())
+    if not rows:
+        return
+
+    documents = defaultdict(list)
+    result = await conn.execute(text("""
+        SELECT d.id, d.application_id, d.document_type, d.verification_status, d.uploaded_at
+        FROM kyc_documents AS d
+        JOIN loan_applications AS la ON la.id = d.application_id
+        WHERE la.lifecycle_status IS NULL
+    """))
+    for doc in result.mappings():
+        documents[doc["application_id"]].append(SimpleNamespace(**doc))
+
+    required_codes = tuple(get_settings().kyc_required_documents)
+    backfilled_at = datetime.now(timezone.utc)
+    updates, events = [], []
+    counts = Counter()
+    fallback, anomalies = [], []
+    for row in rows:
+        application_docs = documents.get(row["id"], [])
+        current, verified = lifecycle.required_documents_state(application_docs, required_codes)
+        kyc = lifecycle.KycEvidence(
+            has_documents=bool(application_docs),
+            has_bank_account=bool(row["has_bank_account"]),
+            required_current=current,
+            required_verified=verified,
+            agreement_status=row["agreement_status"] if row["has_agreement"] else None,
+        )
+        facts = lifecycle.BackfillFacts(
+            prediction_decision=row["prediction_decision"],
+            ml_probability=row["ml_probability"],
+            review_decision=row["review_decision"],
+            kyc=kyc,
+            kyc_completed=row["kyc_overall_status"] == "COMPLETED",
+            disbursed=bool(row["has_completed_disbursement"]),
+            emis_paid=int(row["emis_paid"] or 0),
+            emis_scheduled=int(row["emis_scheduled"] or 0),
+        )
+        outcome = lifecycle.backfill_status(facts)
+        counts[outcome.status] += 1
+        if outcome.fallback:
+            fallback.append(str(row["id"]))
+        if outcome.notes:
+            anomalies.append({
+                "application_id": str(row["id"]),
+                "status": outcome.status,
+                "notes": outcome.notes,
+            })
+
+        updates.append({"id": row["id"], "status": outcome.status, "at": backfilled_at})
+        events.append({
+            "id": uuid.uuid4(),
+            "application_id": row["id"],
+            "event_type": lifecycle.BACKFILL_EVENT,
+            "from_status": None,
+            "to_status": outcome.status,
+            "actor_type": "system",
+            "actor_id": None,
+            "reason": "Status set once from the existing records",
+            "occurred_at": backfilled_at,
+            "payload": to_jsonable({
+                "source": "backfill",
+                "credit_decision": outcome.decision,
+                "decision_source": outcome.decision_source,
+                "decision_from_thresholds": outcome.fallback,
+                "prediction_decision": facts.prediction_decision,
+                "latest_review_decision": facts.review_decision,
+                "kyc_tracking_status": row["kyc_overall_status"],
+                "kyc_documents": len(application_docs),
+                "required_documents_current": kyc.required_current,
+                "required_documents_verified": kyc.required_verified,
+                "bank_account": kyc.has_bank_account,
+                "agreement_status": kyc.agreement_status,
+                "disbursed": facts.disbursed,
+                "emis_paid": facts.emis_paid,
+                "emis_scheduled": facts.emis_scheduled,
+                "anomalies": outcome.notes,
+            }),
+        })
+
+    await conn.execute(
+        text("""
+            UPDATE loan_applications
+            SET lifecycle_status = :status, lifecycle_updated_at = :at
+            WHERE id = :id AND lifecycle_status IS NULL
+        """),
+        updates,
+    )
+    await conn.execute(insert(models.LifecycleEvent.__table__), events)
+    await append_audit_event(conn, {
+        "occurred_at": backfilled_at,
+        "actor_type": "system",
+        "actor_id": None,
+        "action": lifecycle.BACKFILL_REPORT_ACTION,
+        "category": "LOAN",
+        "severity": "WARNING" if anomalies else "INFO",
+        "entity_type": "loan_application",
+        "description": f"Lifecycle status set once for {len(rows)} existing loan applications",
+        "payload": {
+            "counts": dict(sorted(counts.items())),
+            "required_documents": list(required_codes),
+            "decisions_from_thresholds": fallback,
+            "anomalies": anomalies,
+        },
+    })
+    logger.info(
+        "Backfilled loan_applications.lifecycle_status for %d applications: %s (%d anomalies)",
+        len(rows), dict(sorted(counts.items())), len(anomalies),
+    )
+
+
+async def _add_loan_application_lifecycle_status(conn: AsyncConnection) -> None:
+    """loan_applications.lifecycle_status and lifecycle_updated_at (bugfix 2.1).
+
+    The columns are added nullable, backfilled once (``_backfill_lifecycle_status``),
+    then get their defaults, NOT NULL, the CHECK over ``lifecycle.STATES`` and
+    an index. When a row holds a value outside the states, startup stops with
+    the list of rows.
+    """
+    for column, column_type in (
+        ("lifecycle_status", "VARCHAR(20)"),
+        ("lifecycle_updated_at", "TIMESTAMPTZ"),
+    ):
+        if not await _column_exists(conn, "loan_applications", column):
+            await conn.execute(text(
+                f"ALTER TABLE loan_applications ADD COLUMN IF NOT EXISTS {column} {column_type} NULL"
+            ))
+            logger.info("Added loan_applications.%s", column)
+
+    await _backfill_lifecycle_status(conn)
+
+    columns = {
+        row["column_name"]: row
+        for row in (await conn.execute(text("""
+            SELECT column_name, is_nullable, column_default
+            FROM information_schema.columns
+            WHERE table_schema = current_schema()
+              AND table_name = 'loan_applications'
+              AND column_name IN ('lifecycle_status', 'lifecycle_updated_at')
+        """))).mappings()
+    }
+    if columns["lifecycle_updated_at"]["is_nullable"] == "YES":
+        # Rows of the new column that the backfill did not reach (none are expected).
+        await conn.execute(text("""
+            UPDATE loan_applications
+            SET lifecycle_updated_at = now()
+            WHERE lifecycle_updated_at IS NULL
+        """))
+    for column, default in (("lifecycle_status", "'SUBMITTED'"), ("lifecycle_updated_at", "now()")):
+        if columns[column]["column_default"] is None:
+            await conn.execute(text(
+                f"ALTER TABLE loan_applications ALTER COLUMN {column} SET DEFAULT {default}"
+            ))
+        if columns[column]["is_nullable"] == "YES":
+            await conn.execute(text(f"ALTER TABLE loan_applications ALTER COLUMN {column} SET NOT NULL"))
+            logger.info("Set loan_applications.%s NOT NULL", column)
+
+    if not await _constraint_exists(conn, "loan_applications", LIFECYCLE_STATUS_CHECK):
+        states = lifecycle.sql_state_list()
+        invalid = list((await conn.execute(text(f"""
+            SELECT id, lifecycle_status
+            FROM loan_applications
+            WHERE lifecycle_status NOT IN ({states})
+            ORDER BY created_at, id
+            LIMIT 20
+        """))).mappings())
+        if invalid:
+            listed = ", ".join(f"{row['id']} ({row['lifecycle_status']!r})" for row in invalid)
+            raise SchemaPatchError(
+                f"Cannot add {LIFECYCLE_STATUS_CHECK}: these loan applications have a "
+                f"lifecycle_status outside {states}: {listed}"
+            )
+        await conn.execute(text(f"""
+            ALTER TABLE loan_applications
+            ADD CONSTRAINT {LIFECYCLE_STATUS_CHECK} CHECK (lifecycle_status IN ({states}))
+        """))
+        logger.info("Added %s", LIFECYCLE_STATUS_CHECK)
+
+    if not await _index_exists(conn, LIFECYCLE_STATUS_INDEX):
+        await conn.execute(text(
+            f"CREATE INDEX IF NOT EXISTS {LIFECYCLE_STATUS_INDEX} ON loan_applications (lifecycle_status)"
+        ))
+        logger.info("Created index %s", LIFECYCLE_STATUS_INDEX)
+
+
+# ML predictions are immutable (bugfix 2.2) and officer reviews append-only (2.4).
+APPEND_ONLY_PUBLIC_TRIGGERS = (
+    ("loan_predictions", "trg_loan_predictions_immutable", "BEFORE UPDATE OR DELETE", "ROW"),
+    ("loan_predictions", "trg_loan_predictions_no_truncate", "BEFORE TRUNCATE", "STATEMENT"),
+    ("officer_reviews", "trg_officer_reviews_append_only", "BEFORE UPDATE OR DELETE", "ROW"),
+    ("officer_reviews", "trg_officer_reviews_no_truncate", "BEFORE TRUNCATE", "STATEMENT"),
+)
+
+
+async def _make_predictions_and_reviews_append_only(conn: AsyncConnection) -> None:
+    """Triggers that reject changes to loan_predictions and officer_reviews rows."""
+    for table, name, timing, level in APPEND_ONLY_PUBLIC_TRIGGERS:
+        if not await _relation_exists(conn, table):
+            continue
+        if not await _trigger_exists(conn, table, name):
+            await conn.execute(text(
+                f"CREATE TRIGGER {name} {timing} ON {table} "
+                f"FOR EACH {level} EXECUTE FUNCTION public.forbid_mutation()"
+            ))
+            logger.info("Created trigger %s on %s", name, table)
+
+
 # Applied in order. Append new patches at the end.
 PATCHES = (
     _add_loan_application_idempotency,
     _point_officer_columns_at_admin_users,
     _create_docs_audit_events,
     _copy_audit_logs_to_docs,
+    _create_docs_lifecycle_events,
+    _add_loan_application_lifecycle_status,
+    _make_predictions_and_reviews_append_only,
 )
 
 

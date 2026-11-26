@@ -39,6 +39,7 @@ from app.core.idempotency import (
 )
 from app.core.schema_patches import apply_schema_patches
 from app.core.audit import append_audit_event
+from app import lifecycle
 from starlette.concurrency import run_in_threadpool
 
 logger = logging.getLogger(__name__)
@@ -133,9 +134,12 @@ async def http_exception_handler(request: Request, exc: HTTPException):
     else:
         cors_origin = "*"
     
+    content = {"detail": exc.detail, "error_code": getattr(exc, "error_code", "GENERIC_ERROR")}
+    # Extra body fields of an exception, such as lifecycle_status on a 409 from app.lifecycle.
+    content.update(getattr(exc, "response_fields", None) or {})
     return JSONResponse(
         status_code=exc.status_code,
-        content={"detail": exc.detail, "error_code": getattr(exc, "error_code", "GENERIC_ERROR")},
+        content=content,
         headers={
             "Access-Control-Allow-Origin": cors_origin,
             "Access-Control-Allow-Credentials": "true",
@@ -539,13 +543,16 @@ async def get_my_loan_applications(
     user: models.User = Depends(auth.get_current_user),
     db: AsyncSession = Depends(database.get_db)
 ):
-    """Get all loan applications for the current user"""
+    """Get all loan applications for the current user.
+
+    ``decision`` and ``status`` are derived from ``lifecycle_status``.
+    """
     # Use raw SQL without tracking_id column reference
     from sqlalchemy import text
     query = text("""
         SELECT 
             la.id, la.loan_amount, la.loan_purpose, la.created_at, la.loan_duration,
-            lp.decision, lp.approval_probability, lp.interest_rate, lp.emi,
+            la.lifecycle_status, lp.approval_probability, lp.interest_rate, lp.emi,
             COALESCE(kyc.overall_status, 'NOT_STARTED') as kyc_status
         FROM loan_applications la
         LEFT OUTER JOIN loan_predictions lp ON la.id = lp.application_id
@@ -562,14 +569,37 @@ async def get_my_loan_applications(
         "loan_purpose": row.loan_purpose,
         "created_at": row.created_at.isoformat(),
         "tracking_id": str(row.id)[:8].upper(),  # Generate from UUID
-        "decision": row.decision if row.decision else "PENDING",
-        "status": row.decision if row.decision else "PENDING",
+        "decision": lifecycle.decision_for(row.lifecycle_status, "PENDING"),
+        "status": lifecycle.decision_for(row.lifecycle_status, "PENDING"),
+        "lifecycle_status": row.lifecycle_status,
         "approval_probability": float(row.approval_probability) if row.approval_probability else 0,
         "interest_rate": float(row.interest_rate) if row.interest_rate else 0,
         "emi": float(row.emi) if row.emi else 0,
         "tenure": int(row.loan_duration) if row.loan_duration else 0,
         "kyc_status": row.kyc_status
     } for row in rows]
+
+
+@app.get("/loan-applications/{application_id}/timeline")
+async def get_my_application_timeline(
+    application_id: UUID,
+    user: models.User = Depends(auth.get_current_user),
+    db: AsyncSession = Depends(database.get_db)
+):
+    """Lifecycle history of one of the customer's own applications, oldest first.
+
+    Answers 404 for an application of another customer.
+    """
+    application = await db.scalar(
+        select(models.LoanApplication).where(
+            models.LoanApplication.id == application_id,
+            models.LoanApplication.user_id == user.id,
+        )
+    )
+    if application is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Application not found")
+    events = await lifecycle.timeline_events(db, application.id)
+    return lifecycle.timeline_response(application, events, for_admin=False)
 
 
 @app.get("/repayments/me")
@@ -658,13 +688,7 @@ async def request_application_deletion(
         raise HTTPException(status_code=404, detail="Application not found")
     
     # Check if application is already disbursed
-    pred_query = select(models.LoanPrediction).where(
-        models.LoanPrediction.application_id == app_uuid
-    )
-    pred_result = await db.execute(pred_query)
-    prediction = pred_result.scalar_one_or_none()
-    
-    if prediction and prediction.decision == "DISBURSED":
+    if lifecycle.decision_for(application.lifecycle_status) == lifecycle.DISBURSED:
         raise HTTPException(
             status_code=400,
             detail="Cannot delete disbursed applications. Please contact support."
@@ -838,10 +862,18 @@ async def update_application_decision(
     current_admin: models.AdminUser = Depends(auth.get_current_review_officer),
     db: AsyncSession = Depends(database.get_db)
 ):
-    """Record an authenticated bank officer's final application decision."""
+    """Record an authenticated bank officer's decision and move the lifecycle status.
+
+    Allowed only while the application is PENDING_REVIEW or DOCUMENTS_REQUIRED;
+    otherwise 409 INVALID_STATE_TRANSITION with the current ``lifecycle_status``,
+    and nothing changes. Each decision appends an officer_reviews row (earlier
+    reviews are never changed) and moves lifecycle_status to the decision;
+    loan_predictions keeps the ML result. The review, the status, its lifecycle
+    event, the OFFICER_REVIEW_COMPLETED audit event (officer id, decision,
+    justification, time) and the customer notification commit together.
+    """
     normalized_decision = decision.strip().upper()
-    valid_decisions = {"APPROVED", "REJECTED", "DOCUMENTS_REQUIRED"}
-    if normalized_decision not in valid_decisions:
+    if normalized_decision not in lifecycle.OFFICER_DECISIONS:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Invalid decision. Choose APPROVED, REJECTED, or DOCUMENTS_REQUIRED.",
@@ -854,11 +886,13 @@ async def update_application_decision(
             detail="Justification is required and must be at least 10 characters.",
         )
 
+    # A rollback expires current_admin, which shares this request's session.
+    officer_id = current_admin.id
     try:
         application = await db.scalar(
-            select(models.LoanApplication).where(
-                models.LoanApplication.id == application_id
-            )
+            select(models.LoanApplication)
+            .where(models.LoanApplication.id == application_id)
+            .with_for_update()
         )
         if application is None:
             raise HTTPException(
@@ -866,36 +900,52 @@ async def update_application_decision(
                 detail="Application not found.",
             )
 
-        prediction = await db.scalar(
-            select(models.LoanPrediction).where(
+        prediction_id = await db.scalar(
+            select(models.LoanPrediction.id).where(
                 models.LoanPrediction.application_id == application_id
             )
         )
-        if prediction is None:
+        if prediction_id is None:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="This application has no eligibility decision to review.",
             )
-        prediction.decision = normalized_decision
-
-        review = await db.scalar(
-            select(models.OfficerReview).where(
-                models.OfficerReview.application_id == application_id
-            )
+        lifecycle.check_transition(
+            application.lifecycle_status,
+            normalized_decision,
+            allowed_from=lifecycle.OFFICER_REVIEW_STATUSES,
+            action="record an officer decision",
         )
-        if review is None:
-            review = models.OfficerReview(
-                application_id=application_id,
-                officer_id=current_admin.id,
-                final_decision=normalized_decision,
-                justification=normalized_justification,
-            )
-            db.add(review)
-        else:
-            review.officer_id = current_admin.id
-            review.final_decision = normalized_decision
-            review.justification = normalized_justification
-            review.reviewed_at = datetime.now(timezone.utc)
+
+        review = models.OfficerReview(
+            application_id=application_id,
+            officer_id=officer_id,
+            final_decision=normalized_decision,
+            justification=normalized_justification,
+            reviewed_at=datetime.now(timezone.utc),
+        )
+        db.add(review)
+        await db.flush()
+        await lifecycle.transition(
+            db,
+            application,
+            normalized_decision,
+            actor_type="admin",
+            actor_id=officer_id,
+            event_type="OFFICER_DECISION",
+            reason=normalized_justification,
+            details={
+                "review_id": review.id,
+                "decision": normalized_decision,
+                "justification": normalized_justification,
+                "reviewed_at": review.reviewed_at,
+            },
+            audit_action=models.AuditAction.OFFICER_REVIEW_COMPLETED,
+            allowed_from=lifecycle.OFFICER_REVIEW_STATUSES,
+            action="record an officer decision",
+        )
+        new_status = application.lifecycle_status
+        review_id = review.id
 
         customer = await db.scalar(
             select(models.User).where(models.User.id == application.user_id)
@@ -933,9 +983,11 @@ async def update_application_decision(
 
     return {
         "message": f"Application {normalized_decision} successfully.",
-        "decision": normalized_decision,
+        "decision": lifecycle.decision_for(new_status),
+        "lifecycle_status": new_status,
         "application_id": str(application_id),
-        "officer_id": str(current_admin.id),
+        "officer_id": str(officer_id),
+        "review_id": str(review_id),
     }
 
 
@@ -950,9 +1002,22 @@ async def request_documents(
 ):
     """
     Request additional documents from customer. Optionally require office visit.
+
+    Allowed only while the application is PENDING_REVIEW or DOCUMENTS_REQUIRED;
+    otherwise 409 INVALID_STATE_TRANSITION with the current ``lifecycle_status``.
+    Appends an officer_reviews row with final_decision DOCUMENTS_REQUIRED and
+    moves lifecycle_status to DOCUMENTS_REQUIRED (a repeated request keeps it
+    there and adds a timeline event); loan_predictions is not changed. The
+    review, the status, its events and the notification commit together.
     """
+    officer_id = current_admin.id
+
     # Fetch the application
-    app_query = select(models.LoanApplication).where(models.LoanApplication.id == application_id)
+    app_query = (
+        select(models.LoanApplication)
+        .where(models.LoanApplication.id == application_id)
+        .with_for_update()
+    )
     result = await db.execute(app_query)
     application = result.scalars().first()
     
@@ -961,17 +1026,51 @@ async def request_documents(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Application not found"
         )
+    lifecycle.check_transition(
+        application.lifecycle_status,
+        lifecycle.DOCUMENTS_REQUIRED,
+        allowed_from=lifecycle.OFFICER_REVIEW_STATUSES,
+        action="request documents",
+    )
     
-    # Update prediction status
-    pred_query = select(models.LoanPrediction).where(models.LoanPrediction.application_id == application_id)
-    result = await db.execute(pred_query)
-    prediction = result.scalars().first()
-    
-    if prediction:
-        prediction.decision = "DOCUMENTS_REQUIRED"
+    doc_list = [d.strip() for d in document_types.split(",")]
+
+    # The request is a review outcome: append it to the review history.
+    justification = "Documents requested: " + ", ".join(d for d in doc_list if d)
+    if require_office_visit:
+        justification += ". Branch visit with the original documents required"
+    if message:
+        justification += f". Notes: {message}"
+    review = models.OfficerReview(
+        application_id=application.id,
+        officer_id=officer_id,
+        final_decision=lifecycle.DOCUMENTS_REQUIRED,
+        justification=justification,
+        reviewed_at=datetime.now(timezone.utc),
+    )
+    db.add(review)
+    await db.flush()
+    await lifecycle.transition(
+        db,
+        application,
+        lifecycle.DOCUMENTS_REQUIRED,
+        actor_type="admin",
+        actor_id=officer_id,
+        event_type="DOCUMENTS_REQUESTED",
+        reason=justification,
+        details={
+            "review_id": review.id,
+            "documents_requested": doc_list,
+            "office_visit_required": require_office_visit,
+        },
+        audit_action=models.AuditAction.OFFICER_REVIEW_COMPLETED,
+        allowed_from=lifecycle.OFFICER_REVIEW_STATUSES,
+        action="request documents",
+    )
+    new_status = application.lifecycle_status
+    review_id = review.id
     
     # Build notification message
-    doc_list = [d.strip() for d in document_types.split(",")]
     doc_message = f"Additional documents required for your loan application:\n"
     for doc in doc_list:
         doc_message += f"• {doc}\n"
@@ -996,7 +1095,10 @@ async def request_documents(
         "message": "Document request sent to customer",
         "application_id": str(application_id),
         "documents_requested": doc_list,
-        "office_visit_required": require_office_visit
+        "office_visit_required": require_office_visit,
+        "decision": lifecycle.decision_for(new_status),
+        "lifecycle_status": new_status,
+        "review_id": str(review_id),
     }
 
 
@@ -1009,6 +1111,10 @@ async def get_application_full_details(
     """
     Get comprehensive application details including customer info, loan data, 
     KYC documents, and prediction details.
+
+    ``prediction.decision`` is derived from ``lifecycle_status``; the stored ML
+    decision is ``prediction.ml_decision``. ``officer_review`` is the latest
+    review and ``officer_reviews`` the full history, oldest first.
     """
     # Fetch application
     app_query = select(models.LoanApplication).where(models.LoanApplication.id == application_id)
@@ -1036,10 +1142,15 @@ async def get_application_full_details(
     result = await db.execute(docs_query)
     documents = result.scalars().all()
     
-    # Fetch officer review if exists
-    review_query = select(models.OfficerReview).where(models.OfficerReview.application_id == application_id)
+    # Officer review history, oldest first; the last one is the current review
+    review_query = (
+        select(models.OfficerReview)
+        .where(models.OfficerReview.application_id == application_id)
+        .order_by(models.OfficerReview.reviewed_at, models.OfficerReview.id)
+    )
     result = await db.execute(review_query)
-    officer_review = result.scalars().first()
+    officer_reviews = result.scalars().all()
+    officer_review = officer_reviews[-1] if officer_reviews else None
     
     # Fetch agreement if exists
     agree_query = select(models.LoanAgreement).where(models.LoanAgreement.application_id == application_id)
@@ -1054,6 +1165,11 @@ async def get_application_full_details(
             "loan_purpose": application.loan_purpose,
             "loan_duration": application.loan_duration,
             "created_at": application.created_at.isoformat() if application.created_at else None,
+            "lifecycle_status": application.lifecycle_status,
+            "lifecycle_updated_at": (
+                application.lifecycle_updated_at.isoformat() if application.lifecycle_updated_at else None
+            ),
+            "decision": lifecycle.decision_for(application.lifecycle_status),
         },
         "customer": {
             "id": str(customer.id) if customer else None,
@@ -1067,7 +1183,9 @@ async def get_application_full_details(
         "prediction": {
             "approval_probability": prediction.approval_probability if prediction else None,
             "ml_probability": prediction.ml_probability if prediction else None,
-            "decision": prediction.decision if prediction else None,
+            "decision": lifecycle.decision_for(application.lifecycle_status, prediction.decision),
+            "ml_decision": prediction.decision,
+            "lifecycle_status": application.lifecycle_status,
             "decision_reason": prediction.decision_reason if prediction else None,
             "interest_rate": prediction.interest_rate if prediction else None,
             "emi": prediction.emi if prediction else None,
@@ -1091,6 +1209,16 @@ async def get_application_full_details(
             "justification": officer_review.justification if officer_review else None,
             "reviewed_at": officer_review.reviewed_at.isoformat() if officer_review and officer_review.reviewed_at else None,
         } if officer_review else None,
+        "officer_reviews": [
+            {
+                "id": str(review.id),
+                "officer_id": str(review.officer_id),
+                "final_decision": review.final_decision,
+                "justification": review.justification,
+                "reviewed_at": review.reviewed_at.isoformat() if review.reviewed_at else None,
+            }
+            for review in officer_reviews
+        ],
         "agreement": {
             "id": str(agreement.id),
             "status": agreement.status,
@@ -1103,6 +1231,22 @@ async def get_application_full_details(
             "signed_at": agreement.signed_at.isoformat() if agreement.signed_at else None,
         } if agreement else None
     }
+
+
+@app.get("/admin/applications/{application_id}/timeline")
+async def get_application_timeline_admin(
+    application_id: UUID,
+    current_admin: models.AdminUser = Depends(auth.get_current_admin),
+    db: AsyncSession = Depends(database.get_db)
+):
+    """Lifecycle history of any application, oldest first, with actor ids and event details."""
+    application = await db.scalar(
+        select(models.LoanApplication).where(models.LoanApplication.id == application_id)
+    )
+    if application is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Application not found")
+    events = await lifecycle.timeline_events(db, application.id)
+    return lifecycle.timeline_response(application, events, for_admin=True)
 
 
 # =====================================================
@@ -1202,7 +1346,8 @@ async def get_application_by_tracking_id(
             "created_at": matching_app.created_at.isoformat(),
         },
         "prediction": {
-            "decision": prediction.decision if prediction else "PENDING",
+            "decision": lifecycle.decision_for(matching_app.lifecycle_status, "PENDING"),
+            "lifecycle_status": matching_app.lifecycle_status,
             "approval_probability": prediction.approval_probability if prediction else None,
             "risk_score": prediction.risk_score if prediction else None,
             "credit_score": prediction.credit_score if prediction else None,
@@ -1321,9 +1466,20 @@ async def process_disbursement(
         processed_at=datetime.now(timezone.utc)
     )
     db.add(disbursement)
+    await db.flush()  # assigns disbursement.id for the lifecycle event
     
-    # Update loan prediction to DISBURSED
-    prediction.decision = "DISBURSED"
+    # AGREEMENT_SIGNED -> DISBURSED (409 from any other status); the prediction is not changed
+    await lifecycle.transition(
+        db,
+        application,
+        lifecycle.DISBURSED,
+        actor_type="admin",
+        actor_id=current_admin.id,
+        event_type="DISBURSED",
+        reason=f"Loan disbursed, transaction reference {transaction_ref}",
+        details={"disbursement_id": disbursement.id, "amount": application.loan_amount},
+        action="disburse the loan",
+    )
     
     # Create notification for customer
     try:
@@ -1679,12 +1835,12 @@ async def make_emi_payment(
             detail="Application not found or does not belong to you"
         )
     
-    # Check if loan is disbursed
+    # Check if loan is disbursed (lifecycle status DISBURSED, REPAYING or CLOSED)
     pred_query = select(models.LoanPrediction).where(models.LoanPrediction.application_id == application_id)
     result = await db.execute(pred_query)
     prediction = result.scalars().first()
     
-    if not prediction or prediction.decision != "DISBURSED":
+    if not prediction or lifecycle.decision_for(application.lifecycle_status) != lifecycle.DISBURSED:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Loan must be disbursed before making repayments"
@@ -1718,6 +1874,11 @@ async def make_emi_payment(
         due_date=datetime.now(timezone.utc).date()  # For now, set to today
     )
     db.add(repayment)
+    # First EMI: DISBURSED -> REPAYING; every EMI paid: REPAYING -> CLOSED
+    await lifecycle.sync_repayment(
+        db, application, actor_type="customer", actor_id=user.id,
+        details={"emi_number": emi_number},
+    )
     await db.commit()
     await db.refresh(repayment)
     
@@ -2092,11 +2253,15 @@ async def _replay_loan_application(
 
     from loan_advisor import LoanAdvisor
 
-    decision = stored_prediction.decision
+    # The decision comes from the lifecycle status, as in every other response.
+    lifecycle_status = stored_application.lifecycle_status
+    decision = lifecycle.decision_for(lifecycle_status, stored_prediction.decision)
+    credit_decision = lifecycle.credit_decision(lifecycle_status) or decision
     return schemas.LoanApplicationResponse(
         id=stored_application.id,
         created_at=stored_application.created_at,
         decision=decision,
+        lifecycle_status=lifecycle_status,
         decision_reason=stored_prediction.decision_reason or "",
         approval_probability=stored_prediction.approval_probability,
         interest_rate=stored_prediction.interest_rate,
@@ -2106,9 +2271,9 @@ async def _replay_loan_application(
         credit_score_band=stored_prediction.credit_score_band or "",
         credit_rating=stored_prediction.credit_rating or "",
         shap_summary=stored_prediction.shap_summary or [],
-        # The advisor derives both from the decision (loan_advisor.LoanAdvisor.analyze).
-        next_steps=LoanAdvisor._get_next_steps(decision),
-        kyc_required=decision == "APPROVED",
+        # The advisor derives both from the credit decision (loan_advisor.LoanAdvisor.analyze).
+        next_steps=LoanAdvisor._get_next_steps(credit_decision),
+        kyc_required=decision == lifecycle.APPROVED,
     )
 
 
@@ -2135,8 +2300,9 @@ async def submit_loan_application(
     3. Store ML outputs in loan_predictions table
     4. Return comprehensive response
     
-    The application, prediction and LOAN_APPLIED audit entry commit in one
-    transaction. With an Idempotency-Key header, a repeat of the same request
+    The application, prediction, LOAN_APPLIED audit entry and the lifecycle
+    status (SUBMITTED, then the ML decision, each with its docs.lifecycle_events
+    row) commit in one transaction. With an Idempotency-Key header, a repeat of the same request
     returns the original application with HTTP 200 (header Idempotent-Replayed:
     true) and creates nothing; the same key with a different body answers 409.
     
@@ -2207,6 +2373,7 @@ async def submit_loan_application(
             coapplicant_income=application.coapplicant_income,
             idempotency_key=idempotency_key,
             idempotency_fingerprint=fingerprint,
+            lifecycle_status=lifecycle.SUBMITTED,
         )
         db.add(db_application)
         # Get the ID without committing. A concurrent request with the same
@@ -2249,16 +2416,39 @@ async def submit_loan_application(
             actor_type="customer",
         )
         
-        # 5. Commit the application, prediction and audit entry together
+        # 5. Lifecycle: SUBMITTED, then the ML decision (APPROVED, PENDING_REVIEW
+        #    or REJECTED) with its AI_DECISION_GENERATED audit event, so a
+        #    committed application is never left SUBMITTED.
+        await lifecycle.record_submitted(
+            db, db_application, actor_type="customer", actor_id=user_id
+        )
+        await lifecycle.transition(
+            db,
+            db_application,
+            lifecycle.status_for_ml_decision(result['decision']),
+            actor_type="system",
+            event_type="ML_DECISION",
+            reason=result['decision_reason'],
+            details={
+                "ml_decision": result['decision'],
+                "approval_probability": result['approval_probability'],
+                "ml_probability": db_prediction.ml_probability,
+                "model_version": db_prediction.model_version,
+            },
+            audit_action=models.AuditAction.AI_DECISION_GENERATED,
+        )
+        
+        # 6. Commit the application, prediction, lifecycle status and events, and audit entries together
         await db.commit()
         await db.refresh(db_application)
         await db.refresh(db_prediction)
         
-        # 6. Return response
+        # 7. Return response
         response_model = schemas.LoanApplicationResponse(
             id=db_application.id,
             created_at=db_application.created_at,
-            decision=result['decision'],
+            decision=lifecycle.decision_for(db_application.lifecycle_status, result['decision']),
+            lifecycle_status=db_application.lifecycle_status,
             decision_reason=result['decision_reason'],
             approval_probability=result['approval_probability'],
             interest_rate=result['interest_rate']['annual'],
@@ -2457,7 +2647,8 @@ async def get_my_applications(
             customer_id=current_user.customer_id,
             loan_amount=app.loan_amount,
             loan_purpose=app.loan_purpose,
-            decision=prediction.decision if prediction else "PENDING",
+            decision=lifecycle.decision_for(app.lifecycle_status, "PENDING"),
+            lifecycle_status=app.lifecycle_status,
             approval_probability=prediction.approval_probability if prediction else 0,
             created_at=app.created_at,
             reviewed=review is not None
@@ -2510,7 +2701,8 @@ async def get_all_applications(
             customer_id=user.customer_id if user else None,
             loan_amount=app.loan_amount,
             loan_purpose=app.loan_purpose,
-            decision=prediction.decision if prediction else "PENDING",
+            decision=lifecycle.decision_for(app.lifecycle_status, "PENDING"),
+            lifecycle_status=app.lifecycle_status,
             approval_probability=prediction.approval_probability if prediction else 0,
             created_at=app.created_at,
             reviewed=review is not None
@@ -2565,9 +2757,11 @@ async def get_application_detail(
     if not prediction:
         raise HTTPException(status_code=404, detail="Prediction not found")
     
-    # Get officer review if exists
-    review_query = select(models.OfficerReview).where(
-        models.OfficerReview.application_id == application.id
+    # Get the latest officer review, if any
+    review_query = (
+        select(models.OfficerReview)
+        .where(models.OfficerReview.application_id == application.id)
+        .order_by(models.OfficerReview.reviewed_at.desc(), models.OfficerReview.id.desc())
     )
     review_result = await db.execute(review_query)
     review = review_result.scalars().first()
@@ -2578,7 +2772,8 @@ async def get_application_detail(
         customer_name=f"{user.first_name or ''} {user.last_name or ''}".strip() if user else None,
         customer_id=user.customer_id if user else None,
         features=application.features_json,
-        decision=prediction.decision,
+        decision=lifecycle.decision_for(application.lifecycle_status, prediction.decision),
+        lifecycle_status=application.lifecycle_status,
         decision_reason=prediction.decision_reason,
         approval_probability=prediction.approval_probability,
         ml_probability=prediction.ml_probability,
@@ -2613,9 +2808,12 @@ async def get_admin_reports(
         result = await db.execute(select(func.count()).select_from(models.LoanApplication))
         total_loans = result.scalar() or 0
         
-        # 2. Approval Rate
+        # 2. Approval Rate (decision derived from lifecycle_status)
+        lifecycle_status_col = models.LoanApplication.lifecycle_status
         result = await db.execute(
-            select(func.count()).select_from(models.LoanPrediction).where(models.LoanPrediction.decision == "APPROVED")
+            select(func.count()).select_from(models.LoanApplication).where(
+                lifecycle.status_filter(lifecycle_status_col, lifecycle.APPROVED)
+            )
         )
         approved_count = result.scalar() or 0
         approval_rate = round((approved_count / total_loans * 100), 1) if total_loans > 0 else 0
@@ -2630,12 +2828,16 @@ async def get_admin_reports(
         )
         active_users = result.scalar() or 0
         
-        # 5. Loan Status Distribution
+        # 5. Loan Status Distribution (decision derived from lifecycle_status)
         result = await db.execute(
-            select(models.LoanPrediction.decision, func.count(models.LoanPrediction.decision))
-            .group_by(models.LoanPrediction.decision)
+            select(lifecycle_status_col, func.count())
+            .group_by(lifecycle_status_col)
+            .order_by(lifecycle_status_col)
         )
-        status_counts = result.all()
+        decision_counts = defaultdict(int)
+        for lifecycle_status, count in result.all():
+            decision_counts[lifecycle.decision_for(lifecycle_status, lifecycle_status)] += count
+        status_counts = list(decision_counts.items())
         
         color_map = {
             "APPROVED": "#10B981",
@@ -2838,8 +3040,8 @@ async def get_credit_score(
             eligibility_amount=0,
             eligibility_products=[]
         )
-    # Get latest prediction for user
-    query = select(models.LoanPrediction).join(
+    # Get latest prediction for user, with its application (eligibility follows the lifecycle status)
+    query = select(models.LoanPrediction, models.LoanApplication).join(
         models.LoanApplication,
         models.LoanPrediction.application_id == models.LoanApplication.id
     ).where(
@@ -2847,7 +3049,8 @@ async def get_credit_score(
     ).order_by(models.LoanPrediction.created_at.desc())
     
     result = await db.execute(query)
-    prediction = result.scalars().first()
+    row = result.first()
+    prediction, latest_application = row if row else (None, None)
     
     if not prediction:
         # No application yet - return default
@@ -2860,13 +3063,14 @@ async def get_credit_score(
             eligibility_products=[]
         )
     
+    is_approved = lifecycle.decision_for(latest_application.lifecycle_status) == lifecycle.APPROVED
     return schemas.CreditScoreDisplayResponse(
         score_band=prediction.credit_score_band or "700-750",
         rating=prediction.credit_rating or "Good",
         factors=prediction.shap_summary or [],
         last_updated=prediction.created_at,
-        eligibility_amount=prediction.application.loan_amount if prediction.decision == "APPROVED" else 0,
-        eligibility_products=["Personal Loan", "Home Loan"] if prediction.decision == "APPROVED" else []
+        eligibility_amount=latest_application.loan_amount if is_approved else 0,
+        eligibility_products=["Personal Loan", "Home Loan"] if is_approved else []
     )
 
 
@@ -2926,12 +3130,13 @@ async def get_eligibility(
     
     # Calculate income to EMI ratio
     income_to_emi = (prediction.emi / application.monthly_income * 100) if application.monthly_income > 0 else 0
+    is_approved = lifecycle.decision_for(application.lifecycle_status) == lifecycle.APPROVED
     
     return schemas.EligibilityResponse(
         has_application=True,
-        pre_approved_amount=application.loan_amount if prediction.decision == "APPROVED" else None,
-        max_eligible_amount=application.loan_amount * 1.5 if prediction.decision == "APPROVED" else application.loan_amount,
-        eligible_products=["Personal Loan", "Home Loan", "Vehicle Loan"] if prediction.decision == "APPROVED" else ["Personal Loan"],
+        pre_approved_amount=application.loan_amount if is_approved else None,
+        max_eligible_amount=application.loan_amount * 1.5 if is_approved else application.loan_amount,
+        eligible_products=["Personal Loan", "Home Loan", "Vehicle Loan"] if is_approved else ["Personal Loan"],
         approval_probability=prediction.approval_probability,
         credit_rating=prediction.credit_rating,
         income_to_emi_ratio=round(income_to_emi, 2)
@@ -3014,7 +3219,7 @@ async def get_emi_schedule(
     pred_result = await db.execute(pred_query)
     prediction = pred_result.scalars().first()
     
-    if not prediction or prediction.decision != "APPROVED":
+    if not prediction or lifecycle.decision_for(application.lifecycle_status) != lifecycle.APPROVED:
         raise HTTPException(status_code=400, detail="EMI schedule only available for approved loans")
     
     # Check if repayments exist, if not generate them
@@ -3108,6 +3313,13 @@ async def make_payment(
     if repayment.payment_status == "PAID":
         raise HTTPException(status_code=400, detail="EMI already paid")
     
+    # An EMI payment moves the loan to REPAYING (and CLOSED), so it needs a disbursed loan.
+    lifecycle.require_status(
+        await lifecycle.lock_status(db, application),
+        lifecycle.REPAYMENT_STATUSES,
+        action="pay an EMI",
+    )
+    
     # Simulate payment
     import uuid
     payment_ref = payment.payment_reference or f"TXN{uuid.uuid4().hex[:12].upper()}"
@@ -3131,6 +3343,11 @@ async def make_payment(
             "payment_method": payment.payment_method
         },
         actor_type="customer",
+    )
+    # First EMI: DISBURSED -> REPAYING; every EMI paid: REPAYING -> CLOSED
+    await lifecycle.sync_repayment(
+        db, application, actor_type="customer", actor_id=current_user.id,
+        details={"repayment_id": repayment.id, "emi_number": repayment.emi_number},
     )
     
     await db.commit()
@@ -3225,14 +3442,14 @@ async def upload_document(
     if not application or application.user_id != current_user.id:
         raise HTTPException(status_code=404, detail="Application not found")
     
-    # Check if approved
+    # Check if approved (an approved stage of the lifecycle status)
     pred_query = select(models.LoanPrediction).where(
         models.LoanPrediction.application_id == app_uuid
     )
     pred_result = await db.execute(pred_query)
     prediction = pred_result.scalars().first()
     
-    if not prediction or prediction.decision != "APPROVED":
+    if not prediction or lifecycle.decision_for(application.lifecycle_status) != lifecycle.APPROVED:
         raise HTTPException(status_code=400, detail="Documents can only be uploaded for approved loans")
     
     # Validate document number if provided
@@ -3317,6 +3534,10 @@ async def upload_document(
             f"Uploaded {document_type} document: {file.filename}",
             metadata={"file_size": file_size, "document_type": document_type},
             actor_type="customer",
+        )
+        await lifecycle.sync_kyc(
+            db, application, actor_type="customer", actor_id=current_user.id,
+            trigger="document_uploaded", details={"document_id": doc.id},
         )
 
         await db.commit()
@@ -3403,6 +3624,12 @@ async def verify_document(
         document.id,
         f"{verification.status}: {document.document_type}",
         actor_type="admin",
+    )
+    # KYC_SUBMITTED -> KYC_VERIFIED (and on to the agreement stages), or back to KYC_PENDING on a rejection
+    application = await db.get(models.LoanApplication, document.application_id)
+    await lifecycle.sync_kyc(
+        db, application, actor_type="admin", actor_id=current_admin.id,
+        trigger=f"document_{str(verification.status).lower()}", details={"document_id": document.id},
     )
     
     await db.commit()
@@ -3878,11 +4105,12 @@ async def verify_kyc_eligibility(application_id: str, user_id, db: AsyncSession)
     if not prediction:
         raise HTTPException(status_code=400, detail="No decision found for this application")
     
-    # Check if APPROVED
-    if prediction.decision != "APPROVED":
+    # Check if APPROVED: an approved stage of the lifecycle status, up to AGREEMENT_SIGNED
+    loan_status = lifecycle.decision_for(application.lifecycle_status, application.lifecycle_status)
+    if loan_status != lifecycle.APPROVED:
         raise HTTPException(
             status_code=403, 
-            detail=f"KYC not available. Loan status: {prediction.decision}. Only APPROVED loans can proceed to KYC."
+            detail=f"KYC not available. Loan status: {loan_status}. Only APPROVED loans can proceed to KYC."
         )
     
     # Get or create KYC tracking
@@ -3931,7 +4159,8 @@ async def get_kyc_status(
     
     return {
         "application_id": str(application.id),
-        "loan_status": prediction.decision,
+        "loan_status": lifecycle.decision_for(application.lifecycle_status),
+        "lifecycle_status": application.lifecycle_status,
         "kyc_eligible": True,
         "step_1_documents": kyc_tracking.step_1_documents,
         "step_1_docs_required": 4,
@@ -4111,6 +4340,10 @@ async def link_previous_document(
         },
         actor_type="customer",
     )
+    await lifecycle.sync_kyc(
+        db, application, actor_type="customer", actor_id=current_user.id,
+        trigger="document_linked", details={"document_id": new_doc.id},
+    )
     
     await db.commit()
     await db.refresh(new_doc)
@@ -4240,6 +4473,11 @@ async def upload_kyc_document(
         metadata={"file_size": file_size, "file_type": file.content_type},
         actor_type="customer",
     )
+    # APPROVED -> KYC_PENDING on the first upload; KYC_SUBMITTED once every required type is uploaded
+    await lifecycle.sync_kyc(
+        db, application, actor_type="customer", actor_id=current_user.id,
+        trigger="document_uploaded", details={"document_id": doc.id},
+    )
     
     await db.commit()
     await db.refresh(doc)
@@ -4310,7 +4548,13 @@ async def delete_kyc_document(
     )
     
     # Delete from database
+    deleted_document_id = document.id
     await db.delete(document)
+    # KYC_SUBMITTED -> KYC_PENDING when a required document type has no current document any more
+    await lifecycle.sync_kyc(
+        db, application, actor_type="customer", actor_id=current_user.id,
+        trigger="document_deleted", details={"document_id": deleted_document_id},
+    )
     await db.commit()
     
     # Get updated document count
@@ -4403,6 +4647,11 @@ async def submit_bank_details(
         description=f"Bank details submitted for loan application",
         request=request,
         actor_type="customer",
+    )
+    # APPROVED -> KYC_PENDING when the bank details come first
+    await lifecycle.sync_kyc(
+        db, application, actor_type="customer", actor_id=current_user.id,
+        trigger="bank_details_saved", details={"bank_account_id": bank_details.id},
     )
     
     await db.commit()
@@ -4530,6 +4779,13 @@ understood, and agree to all terms and conditions.
             agreement_summary=agreement_text.strip()
         )
         db.add(agreement)
+        await db.flush()  # assigns agreement.id for the lifecycle event
+        # KYC_VERIFIED -> AGREEMENT_ISSUED; an agreement created before KYC is verified
+        # leaves the status, which reaches AGREEMENT_ISSUED when the last document is verified
+        await lifecycle.sync_kyc(
+            db, application, actor_type="customer", actor_id=current_user.id,
+            trigger="agreement_created", details={"agreement_id": agreement.id},
+        )
         await db.commit()
         await db.refresh(agreement)
     
@@ -4930,6 +5186,11 @@ async def sign_loan_agreement(
         request=request,
         actor_type="customer",
     )
+    # AGREEMENT_ISSUED -> AGREEMENT_SIGNED (before KYC is verified the status waits, see sync_kyc)
+    await lifecycle.sync_kyc(
+        db, application, actor_type="customer", actor_id=current_user.id,
+        trigger="agreement_signed", details={"agreement_id": agreement.id},
+    )
     
     await db.commit()
     
@@ -5003,6 +5264,10 @@ async def complete_kyc(
         description="KYC process completed - eligible for disbursement",
         request=request,
         actor_type="customer",
+    )
+    await lifecycle.sync_kyc(
+        db, application, actor_type="customer", actor_id=current_user.id,
+        trigger="kyc_completed", details={"kyc_status_id": kyc_tracking.id},
     )
     
     await db.commit()
@@ -5078,7 +5343,7 @@ async def get_loan_report(application_id: str, db: AsyncSession = Depends(databa
         
         # Helper to safely get nested dicts if stored as such, or reconstruct
         analysis_result = {
-            "decision": pred.decision,
+            "decision": lifecycle.decision_for(application.lifecycle_status, pred.decision),
             "decision_reason": pred.decision_reason,
             "approval_probability": pred.approval_probability,
             "loan_details": {
@@ -5287,7 +5552,7 @@ async def get_shared_report(token: str, db: AsyncSession = Depends(database.get_
         credit_score = (credit_min + credit_max) // 2  # Use midpoint for display
         
         analysis_result = {
-            "decision": pred.decision,
+            "decision": lifecycle.decision_for(application.lifecycle_status, pred.decision),
             "decision_reason": pred.decision_reason,
             "approval_probability": pred.approval_probability,
             "loan_details": {
@@ -5734,28 +5999,19 @@ async def get_admin_dashboard_stats(
     admin = Depends(auth.require_admin()),
     db: AsyncSession = Depends(database.get_db)
 ):
-    """Get dashboard statistics for admin"""
+    """Get dashboard statistics for admin (counts by the decision derived from lifecycle_status)"""
     # Count applications by status
     total_result = await db.execute(select(func.count(models.LoanApplication.id)))
     total_loans = total_result.scalar() or 0
     
-    pending_result = await db.execute(
-        select(func.count(models.LoanPrediction.id))
-        .where(models.LoanPrediction.decision == "PENDING_REVIEW")
-    )
-    pending_count = pending_result.scalar() or 0
-    
-    approved_result = await db.execute(
-        select(func.count(models.LoanPrediction.id))
-        .where(models.LoanPrediction.decision == "APPROVED")
-    )
-    approved_count = approved_result.scalar() or 0
-    
-    rejected_result = await db.execute(
-        select(func.count(models.LoanPrediction.id))
-        .where(models.LoanPrediction.decision == "REJECTED")
-    )
-    rejected_count = rejected_result.scalar() or 0
+    status_col = models.LoanApplication.lifecycle_status
+    counts_result = await db.execute(select(status_col, func.count()).group_by(status_col))
+    decision_counts = defaultdict(int)
+    for lifecycle_status, count in counts_result.all():
+        decision_counts[lifecycle.decision_for(lifecycle_status, lifecycle_status)] += count
+    pending_count = decision_counts[lifecycle.PENDING_REVIEW]
+    approved_count = decision_counts[lifecycle.APPROVED]
+    rejected_count = decision_counts[lifecycle.REJECTED]
     
     # Sum disbursed amount
     disbursed_result = await db.execute(
@@ -5780,7 +6036,12 @@ async def get_all_applications(
     admin = Depends(auth.require_admin()),
     db: AsyncSession = Depends(database.get_db)
 ):
-    """Get all loan applications with optional status filter"""
+    """Get all loan applications with optional status filter.
+
+    ``status`` is a decision (APPROVED matches every approved stage up to
+    AGREEMENT_SIGNED, DISBURSED also matches REPAYING and CLOSED) or an exact
+    lifecycle status. ``decision`` is derived from ``lifecycle_status``.
+    """
     query = (
         select(models.LoanApplication, models.LoanPrediction, models.User)
         .outerjoin(models.LoanPrediction, models.LoanApplication.id == models.LoanPrediction.application_id)
@@ -5789,7 +6050,7 @@ async def get_all_applications(
     )
     
     if status:
-        query = query.where(models.LoanPrediction.decision == status.upper())
+        query = query.where(lifecycle.status_filter(models.LoanApplication.lifecycle_status, status))
     
     result = await db.execute(query)
     rows = result.all()
@@ -5804,7 +6065,8 @@ async def get_all_applications(
             "email": user.email,
             "loan_amount": app.loan_amount,
             "loan_purpose": app.loan_purpose,
-            "decision": pred.decision if pred else "PROCESSING",
+            "decision": lifecycle.decision_for(app.lifecycle_status, "PROCESSING"),
+            "lifecycle_status": app.lifecycle_status,
             "decision_reason": pred.decision_reason if pred else None,
             "approval_probability": pred.approval_probability if pred else 0,
             "interest_rate": pred.interest_rate if pred else 0,
@@ -5852,8 +6114,10 @@ async def get_application_details(
         "loan_amount": app.loan_amount,
         "loan_purpose": app.loan_purpose,
         "loan_duration": app.loan_duration,
+        "lifecycle_status": app.lifecycle_status,
         "prediction": {
-            "decision": pred.decision if pred else "PROCESSING",
+            "decision": lifecycle.decision_for(app.lifecycle_status, "PROCESSING"),
+            "ml_decision": pred.decision if pred else None,
             "decision_reason": pred.decision_reason if pred else None,
             "approval_probability": pred.approval_probability if pred else 0,
             "interest_rate": pred.interest_rate if pred else 0,
@@ -5940,9 +6204,20 @@ async def process_disbursement(
     )
     
     db.add(disbursement)
+    await db.flush()  # assigns disbursement.id for the lifecycle event
     
-    # Update loan prediction to DISBURSED status
-    pred.decision = "DISBURSED"
+    # AGREEMENT_SIGNED -> DISBURSED (409 from any other status); the prediction is not changed
+    await lifecycle.transition(
+        db,
+        app,
+        lifecycle.DISBURSED,
+        actor_type="admin",
+        actor_id=admin.id,
+        event_type="DISBURSED",
+        reason=f"Loan disbursed, transaction reference {transaction_ref}",
+        details={"disbursement_id": disbursement.id, "amount": app.loan_amount},
+        action="disburse the loan",
+    )
     
     # GENERATE COMPLETE EMI SCHEDULE
     # Create Repayment entries for the full tenure with status "DUE"
@@ -6088,6 +6363,13 @@ async def verify_document_admin(
         metadata={"notes": notes, "verified_count": verified_count},
         actor_type="admin",
     )
+    # KYC_SUBMITTED -> KYC_VERIFIED once every required type is VERIFIED (and on to the
+    # agreement stages when the agreement already exists), or back to KYC_PENDING on a rejection
+    application = await db.get(models.LoanApplication, document.application_id)
+    await lifecycle.sync_kyc(
+        db, application, actor_type="admin", actor_id=admin.id,
+        trigger=f"document_{status.lower()}", details={"document_id": document.id},
+    )
     
     await db.commit()
     await db.refresh(document)
@@ -6097,7 +6379,8 @@ async def verify_document_admin(
         "id": str(document.id),
         "verification_status": document.verification_status,
         "verified_count": verified_count,
-        "all_verified": verified_count >= 4
+        "all_verified": verified_count >= 4,
+        "lifecycle_status": application.lifecycle_status,
     }
 
 
@@ -6185,7 +6468,7 @@ async def admin_download_report(
         credit_score = (credit_min + credit_max) // 2
         
         analysis_result = {
-            "decision": pred.decision,
+            "decision": lifecycle.decision_for(application.lifecycle_status, pred.decision),
             "decision_reason": pred.decision_reason,
             "approval_probability": pred.approval_probability,
             "loan_details": {
