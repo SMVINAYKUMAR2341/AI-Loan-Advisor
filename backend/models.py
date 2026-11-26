@@ -1,7 +1,10 @@
 import uuid
-from sqlalchemy import Column, String, Boolean, DateTime, Date, Text, Float, Integer, ForeignKey, Index, func, text
+from sqlalchemy import (
+    CHAR, BigInteger, CheckConstraint, Column, String, Boolean, DateTime, Date, Text, Float, Integer,
+    ForeignKey, Identity, Index, MetaData, UniqueConstraint, func, text,
+)
 from sqlalchemy.dialects.postgresql import UUID, JSONB
-from sqlalchemy.orm import relationship
+from sqlalchemy.orm import declarative_base, relationship
 from database import Base
 
 
@@ -248,7 +251,8 @@ class KYCDocument(Base):
     verification_status = Column(String(20), default="PENDING")  # PENDING, VERIFIED, REJECTED
     verification_notes = Column(Text, nullable=True)
     verification_details = Column(JSONB, nullable=True) # Stores results from image validation
-    verified_by = Column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
+    # The admin officer who verified or rejected the document (admin_users, not users).
+    verified_by = Column(UUID(as_uuid=True), ForeignKey("admin_users.id"), nullable=True)
     
     # Timestamps
     uploaded_at = Column(DateTime(timezone=True), server_default=func.now())
@@ -257,7 +261,7 @@ class KYCDocument(Base):
     # Relationships
     application = relationship("LoanApplication", backref="documents")
     user = relationship("User", foreign_keys=[user_id])
-    verifier = relationship("User", foreign_keys=[verified_by])
+    verifier = relationship("AdminUser", foreign_keys=[verified_by])
 
 
 class Repayment(Base):
@@ -445,8 +449,8 @@ class DeletionRequest(Base):
     reason = Column(Text, nullable=True)
     status = Column(String(20), default="PENDING")  # PENDING, APPROVED, REJECTED
     
-    # Admin Review
-    reviewed_by = Column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
+    # Admin Review (the reviewing officer is an admin_users row)
+    reviewed_by = Column(UUID(as_uuid=True), ForeignKey("admin_users.id"), nullable=True)
     review_notes = Column(Text, nullable=True)
     reviewed_at = Column(DateTime(timezone=True), nullable=True)
     
@@ -457,14 +461,14 @@ class DeletionRequest(Base):
     # Relationships
     application = relationship("LoanApplication", backref="deletion_requests")
     user = relationship("User", foreign_keys=[user_id])
-    reviewer = relationship("User", foreign_keys=[reviewed_by])
+    reviewer = relationship("AdminUser", foreign_keys=[reviewed_by])
 
 
 class AuditLog(Base):
     """
-    Audit Trail - RBI-compliant immutable audit log.
-    Logs all security-relevant user actions.
-    IMMUTABLE: No UPDATE or DELETE allowed.
+    Legacy audit trail, kept with its rows. The application no longer writes
+    here: ``log_audit`` appends to the hash-chained ``docs.audit_events``
+    (``AuditEvent`` below), and startup copies these rows there once.
     """
     __tablename__ = "audit_logs"
     
@@ -502,6 +506,84 @@ class AuditLog(Base):
     
     # Relationships
     user = relationship("User", backref="audit_logs")
+
+
+# =============================================================================
+# DOCS SCHEMA - JSONB documents and append-only event stores
+# =============================================================================
+# Tables in the PostgreSQL schema ``docs`` use their own MetaData, so the
+# startup ``Base.metadata.create_all`` never touches them. The DDL, indexes and
+# append-only triggers are applied by app/core/schema_patches.py and must match
+# these declarations. Keys to public rows are plain UUID columns without
+# foreign keys.
+DocsBase = declarative_base(metadata=MetaData(schema="docs"))
+
+
+class AuditEvent(DocsBase):
+    """
+    Tamper-evident audit trail (``docs.audit_events``), written only through
+    ``app.core.audit.append_audit_event`` (``log_audit`` in main.py).
+    Each row stores the previous row's hash and
+    ``hash = sha256(prev_hash + canonical JSON of the row)``; see
+    app/core/audit_chain.py. A trigger rejects UPDATE, DELETE and TRUNCATE.
+    """
+    __tablename__ = "audit_events"
+    __table_args__ = (
+        UniqueConstraint("id", name="uq_audit_events_id"),
+        UniqueConstraint("hash", name="uq_audit_events_hash"),
+        CheckConstraint(
+            "actor_type IN ('customer', 'admin', 'system')", name="ck_audit_events_actor_type"
+        ),
+        CheckConstraint(
+            "prev_hash ~ '^[0-9a-f]{64}$' AND hash ~ '^[0-9a-f]{64}$'", name="ck_audit_events_hashes"
+        ),
+        CheckConstraint("jsonb_typeof(payload) = 'object'", name="ck_audit_events_payload_object"),
+        Index("ix_audit_events_actor", "actor_type", "actor_id", "occurred_at"),
+        Index("ix_audit_events_entity", "entity_id", "occurred_at"),
+        Index("ix_audit_events_action", "action"),
+        # One copy per legacy audit_logs row.
+        Index(
+            "uq_audit_events_legacy_audit_log_id",
+            text("(payload ->> 'legacy_audit_log_id')"),
+            unique=True,
+            postgresql_where=text("(payload ->> 'legacy_audit_log_id') IS NOT NULL"),
+        ),
+    )
+
+    # Chain order. The hash chain links rows in seq order.
+    seq = Column(BigInteger, Identity(always=True), primary_key=True)
+    id = Column(UUID(as_uuid=True), nullable=False)
+    occurred_at = Column(DateTime(timezone=True), nullable=False)
+
+    # Who: a users id for "customer", an admin_users id for "admin", none for "system".
+    actor_type = Column(String(10), nullable=False)
+    actor_id = Column(UUID(as_uuid=True), nullable=True)
+
+    # What
+    action = Column(String(100), nullable=False)
+    category = Column(String(50), nullable=True)  # SECURITY, LOAN, KYC, PAYMENT, PROFILE, ADMIN_BANK
+    severity = Column(String(20), nullable=True)  # INFO, WARNING, CRITICAL
+    entity_type = Column(String(50), nullable=True)
+    entity_id = Column(UUID(as_uuid=True), nullable=True)
+    description = Column(Text, nullable=True)
+
+    # Request fields (device and coarse location, as in the legacy audit_logs)
+    session_id = Column(UUID(as_uuid=True), nullable=True)
+    ip_hash = Column(String(64), nullable=True)
+    ip_address = Column(String(50), nullable=True)  # masked
+    user_agent = Column(String(500), nullable=True)
+    device_type = Column(String(50), nullable=True)
+    browser = Column(String(100), nullable=True)
+    os = Column(String(100), nullable=True)
+    location_city = Column(String(100), nullable=True)
+    location_country = Column(String(100), nullable=True)
+
+    # {"metadata": <caller metadata>} for new events; copies of audit_logs rows
+    # add "source": "audit_logs", "legacy_audit_log_id", "legacy_user_id" and "copied_at".
+    payload = Column(JSONB, nullable=False, server_default=text("'{}'::jsonb"))
+
+    prev_hash = Column(CHAR(64), nullable=False)
+    hash = Column(CHAR(64), nullable=False)
 
 
 class UserSession(Base):
@@ -692,8 +774,8 @@ class Disbursement(Base):
     # Receipt (optional)
     receipt_path = Column(String(500), nullable=True)
     
-    # Admin who processed
-    processed_by = Column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
+    # Admin who processed (admin_users, not users)
+    processed_by = Column(UUID(as_uuid=True), ForeignKey("admin_users.id"), nullable=True)
     remarks = Column(Text, nullable=True)
     
     # Timestamps

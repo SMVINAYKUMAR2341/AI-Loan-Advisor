@@ -38,6 +38,7 @@ from app.core.idempotency import (
     request_fingerprint,
 )
 from app.core.schema_patches import apply_schema_patches
+from app.core.audit import append_audit_event
 from starlette.concurrency import run_in_threadpool
 
 logger = logging.getLogger(__name__)
@@ -319,7 +320,8 @@ async def login(
             db, user.id,
             models.AuditAction.LOGIN_FAILED,
             description="Failed login attempt - invalid password",
-            request=request
+            request=request,
+            actor_type="customer",
         )
         await db.commit()
         raise HTTPException(
@@ -334,7 +336,8 @@ async def login(
                 db, user.id,
                 models.AuditAction.LOGIN_FAILED,
                 description="Failed login attempt - invalid Customer ID",
-                request=request
+                request=request,
+                actor_type="customer",
             )
             await db.commit()
             raise HTTPException(
@@ -349,7 +352,8 @@ async def login(
                 db, user.id,
                 models.AuditAction.LOGIN_FAILED,
                 description="Failed login attempt - invalid email",
-                request=request
+                request=request,
+                actor_type="customer",
             )
             await db.commit()
             raise HTTPException(
@@ -369,7 +373,8 @@ async def login(
                 db, user.id,
                 models.AuditAction.LOGIN_FAILED,
                 description="Failed login attempt - invalid PIN",
-                request=request
+                request=request,
+                actor_type="customer",
             )
             await db.commit()
             raise HTTPException(
@@ -417,7 +422,8 @@ async def login(
             models.AuditAction.LOGIN_SUCCESS,
             description="User logged in successfully",
             request=request,
-            session_id=session_id
+            session_id=session_id,
+            actor_type="customer",
         )
         await db.commit()
     except Exception as audit_error:
@@ -688,18 +694,18 @@ async def request_application_deletion(
     
     db.add(deletion_request)
     
-    # Log the action
-    audit_log = models.AuditLog(
-        user_id=user.id,
-        action="request_application_deletion",
-        event_category="LOAN",
-        severity="INFO",
+    # Log the action; it commits together with the deletion request
+    await log_audit(
+        db, user.id,
+        "request_application_deletion",
         entity_type="loan_application",
         entity_id=app_uuid,
         description=f"User requested deletion of application {str(app_uuid)[:8].upper()}",
-        extra_data={"reason": reason}
+        metadata={"reason": reason},
+        actor_type="customer",
+        category="LOAN",
+        severity="INFO",
     )
-    db.add(audit_log)
     
     await db.commit()
     
@@ -2239,7 +2245,8 @@ async def submit_loan_application(
             description=f"Applied for {application.loan_purpose} loan of ₹{application.loan_amount:,}",
             metadata={"amount": application.loan_amount, "purpose": application.loan_purpose},
             request=request,
-            session_id=None 
+            session_id=None,
+            actor_type="customer",
         )
         
         # 5. Commit the application, prediction and audit entry together
@@ -2292,15 +2299,29 @@ async def submit_loan_application(
 # ACTIVITY & AUDIT LOG ENDPOINTS
 # =====================================================
 
+def _customer_audit_events(user_id, category: str = None):
+    """The customer's own events in docs.audit_events, newest first."""
+    query = select(models.AuditEvent).where(
+        models.AuditEvent.actor_type == "customer",
+        models.AuditEvent.actor_id == user_id,
+    )
+    if category is not None:
+        query = query.where(models.AuditEvent.category == category)
+    return query.order_by(models.AuditEvent.occurred_at.desc(), models.AuditEvent.seq.desc())
+
+
+def _audit_metadata(event):
+    """The caller's metadata of an audit event (audit_logs.extra_data before the move)."""
+    return (event.payload or {}).get("metadata")
+
+
 @app.get("/activity", response_model=dict)
 async def get_all_activity(
     current_user: models.User = Depends(auth.get_current_user),
     db: AsyncSession = Depends(database.get_db)
 ):
     """Get all activity logs for the current user"""
-    query = select(models.AuditLog).where(
-        models.AuditLog.user_id == current_user.id
-    ).order_by(models.AuditLog.created_at.desc()).limit(50)
+    query = _customer_audit_events(current_user.id).limit(50)
     
     result = await db.execute(query)
     events = result.scalars().all()
@@ -2310,10 +2331,10 @@ async def get_all_activity(
             {
                 "id": str(e.id),
                 "action": e.action,
-                "category": e.event_category or "PROFILE",
+                "category": e.category or "PROFILE",
                 "severity": e.severity or "INFO",
                 "description": e.description or e.action.replace("_", " ").title(),
-                "timestamp": e.created_at.isoformat() if e.created_at else None,
+                "timestamp": e.occurred_at.isoformat() if e.occurred_at else None,
                 "device": f"{e.browser or 'Unknown'} - {e.os or 'Unknown'}",
                 "location": f"{e.location_city or 'Unknown'}, {e.location_country or 'Unknown'}"
             }
@@ -2340,10 +2361,7 @@ async def get_activity_by_category(
     
     db_category = category_map.get(category.lower(), category.upper())
     
-    query = select(models.AuditLog).where(
-        models.AuditLog.user_id == current_user.id,
-        models.AuditLog.event_category == db_category
-    ).order_by(models.AuditLog.created_at.desc()).limit(50)
+    query = _customer_audit_events(current_user.id, db_category).limit(50)
     
     result = await db.execute(query)
     events = result.scalars().all()
@@ -2353,10 +2371,10 @@ async def get_activity_by_category(
             {
                 "id": str(e.id),
                 "action": e.action,
-                "category": e.event_category or "PROFILE",
+                "category": e.category or "PROFILE",
                 "severity": e.severity or "INFO",
                 "description": e.description or e.action.replace("_", " ").title(),
-                "timestamp": e.created_at.isoformat() if e.created_at else None,
+                "timestamp": e.occurred_at.isoformat() if e.occurred_at else None,
                 "device": f"{e.browser or 'Unknown'} - {e.os or 'Unknown'}",
                 "location": f"{e.location_city or 'Unknown'}, {e.location_country or 'Unknown'}"
             }
@@ -2705,6 +2723,37 @@ async def get_admin_reports(
             statusDistribution=[]
         )
 
+def _audit_request_fields(request) -> dict:
+    """Device and network fields of an audit event, read from the request (best effort)."""
+    fields = dict.fromkeys((
+        "user_agent", "ip_hash", "ip_address", "device_type", "browser", "os",
+        "location_city", "location_country",
+    ))
+    if request is None:
+        return fields
+    try:
+        import device_utils
+
+        user_agent = request.headers.get("User-Agent", "")
+        ip = device_utils.get_client_ip(request)
+        device_info = device_utils.parse_user_agent(user_agent)
+        location = device_utils.get_location_from_ip(ip)
+        fields.update(
+            user_agent=user_agent,
+            ip_hash=device_utils.hash_ip(ip),
+            ip_address=device_utils.mask_ip(ip),
+            device_type=device_info.get("device_type"),
+            browser=device_info.get("browser"),
+            os=device_info.get("os"),
+            location_city=location.get("city"),
+            location_country=location.get("country"),
+        )
+    except Exception as exc:
+        # Device details are optional; the event itself is still written.
+        logger.warning("Audit event recorded without device details: %s", exc)
+    return fields
+
+
 async def log_audit(
     db: AsyncSession,
     user_id,
@@ -2714,68 +2763,58 @@ async def log_audit(
     description: str = None,
     metadata: dict = None,
     request = None,
-    session_id = None
+    session_id = None,
+    *,
+    actor_type: str,
+    extra_data: dict = None,
+    category: str = None,
+    severity: str = None,
 ):
-    try:
-        import device_utils
-        
-        # Get device info from request if provided
-        device_type = None
-        browser = None
-        os_name = None
-        ip_hash = None
-        ip_address = None
-        location_city = None
-        location_country = None
-        user_agent = None
-        
-        if request:
-            user_agent = request.headers.get("User-Agent", "")
-            ip = device_utils.get_client_ip(request)
-            
-            device_info = device_utils.parse_user_agent(user_agent)
-            device_type = device_info.get("device_type")
-            browser = device_info.get("browser")
-            os_name = device_info.get("os")
-            
-            ip_hash = device_utils.hash_ip(ip)
-            ip_address = device_utils.mask_ip(ip)
-            
-            location = device_utils.get_location_from_ip(ip)
-            location_city = location.get("city")
-            location_country = location.get("country")
-        
-        event_category = models.AuditAction.get_category(action)
-        severity = models.AuditAction.get_severity(action)
-        
-        if not description:
-            description = device_utils.format_event_description(action, metadata) if request else action
-        
-        audit_entry = models.AuditLog(
-            user_id=user_id,
-            action=action,
-            event_category=event_category,
-            severity=severity,
-            entity_type=entity_type,
-            entity_id=entity_id,
-            description=description,
-            extra_data=metadata,
-            session_id=session_id,
-            device_type=device_type,
-            browser=browser,
-            os=os_name,
-            ip_hash=ip_hash,
-            ip_address=ip_address,
-            location_city=location_city,
-            location_country=location_country,
-            user_agent=user_agent
-        )
-        db.add(audit_entry)
-        # We don't commit here, it's the caller's responsibility
-    except Exception as e:
-        print(f"Error in log_audit: {e}")
-        # Audit logging should never crash the main application
-    # Don't commit here - let the calling function handle transaction
+    """Append one hash-chained event to docs.audit_events in the caller's transaction.
+
+    ``actor_type`` is "customer" (``user_id`` is a users id), "admin" (an
+    admin_users id) or "system" (``user_id`` may be None). ``extra_data`` is
+    an alias of ``metadata``; ``category`` and ``severity`` default to the
+    AuditAction mapping. The event is written at once and holds the audit
+    chain lock until the caller's transaction ends. This function never
+    commits: the caller commits once, after it, so the business write and its
+    audit event commit or roll back together. Database errors propagate.
+    """
+    if metadata is not None and extra_data is not None:
+        raise TypeError("log_audit() takes metadata or extra_data, not both")
+    if metadata is None:
+        metadata = extra_data
+
+    import device_utils
+
+    if not description:
+        description = device_utils.format_event_description(action, metadata) if request else action
+
+    payload = {}
+    if metadata is not None:
+        payload["metadata"] = metadata
+    if entity_id is not None and not isinstance(entity_id, uuid.UUID):
+        try:
+            entity_id = uuid.UUID(str(entity_id))
+        except ValueError:
+            # Not a UUID: keep the reference in the payload instead.
+            payload["entity_ref"] = str(entity_id)
+            entity_id = None
+
+    await append_audit_event(db, {
+        "occurred_at": datetime.now(timezone.utc),
+        "actor_type": actor_type,
+        "actor_id": user_id,
+        "action": action,
+        "category": category or models.AuditAction.get_category(action),
+        "severity": severity or models.AuditAction.get_severity(action),
+        "entity_type": entity_type,
+        "entity_id": entity_id,
+        "description": description,
+        "session_id": session_id,
+        **_audit_request_fields(request),
+        "payload": payload,
+    })
 
 
 # =====================================================
@@ -3090,7 +3129,8 @@ async def make_payment(
             "amount": repayment.emi_amount, 
             "emi_number": repayment.emi_number,
             "payment_method": payment.payment_method
-        }
+        },
+        actor_type="customer",
     )
     
     await db.commit()
@@ -3238,44 +3278,48 @@ async def upload_document(
             api_secret=settings.cloudinary_api_secret,
         )
 
-        # Start a transaction
-        async with db.begin():
-            # Upload to Cloudinary - use file_content bytes since file.read() already consumed the stream
-            try:
-                upload_result = cloudinary.uploader.upload(
-                    _io.BytesIO(file_content),
-                    folder=f"kyc_documents/{current_user.id}/{application_id}",
-                    public_id=f"{document_type}_{uuid.uuid4().hex[:8]}",
-                    overwrite=True,
-                    resource_type="auto",
-                )
-            except Exception as e:
-                raise APIException(status_code=500, detail=f"Cloudinary upload failed: {str(e)}", error_code="CLOUDINARY_UPLOAD_FAILED")
-
-            # Create document record
-            doc = models.KYCDocument(
-                application_id=app_uuid,
-                user_id=current_user.id,
-                document_type=document_type,
-                file_name=upload_result.get("public_id"),
-                file_path=upload_result.get("secure_url"),
-                file_size=file_size,
-                mime_type=file.content_type,
-                verification_status="PENDING",
-                verification_details=validation_results
+        # The session's transaction is already open (the reads above began it),
+        # so no nested db.begin(): the document row and its audit event are
+        # committed once below, and any failure rolls both back.
+        # Upload to Cloudinary - use file_content bytes since file.read() already consumed the stream
+        try:
+            upload_result = cloudinary.uploader.upload(
+                _io.BytesIO(file_content),
+                folder=f"kyc_documents/{current_user.id}/{application_id}",
+                public_id=f"{document_type}_{uuid.uuid4().hex[:8]}",
+                overwrite=True,
+                resource_type="auto",
             )
-            db.add(doc)
+        except Exception as e:
+            raise APIException(status_code=500, detail=f"Cloudinary upload failed: {str(e)}", error_code="CLOUDINARY_UPLOAD_FAILED")
 
-            # Log audit
-            await log_audit(
-                db, current_user.id,
-                models.AuditAction.DOCUMENT_UPLOADED,
-                "kyc_document",
-                doc.id,
-                f"Uploaded {document_type} document: {file.filename}",
-                metadata={"file_size": file_size, "document_type": document_type}
-            )
+        # Create document record
+        doc = models.KYCDocument(
+            application_id=app_uuid,
+            user_id=current_user.id,
+            document_type=document_type,
+            file_name=upload_result.get("public_id"),
+            file_path=upload_result.get("secure_url"),
+            file_size=file_size,
+            mime_type=file.content_type,
+            verification_status="PENDING",
+            verification_details=validation_results
+        )
+        db.add(doc)
+        await db.flush()  # assigns doc.id for the audit event
 
+        # Log audit
+        await log_audit(
+            db, current_user.id,
+            models.AuditAction.DOCUMENT_UPLOADED,
+            "kyc_document",
+            doc.id,
+            f"Uploaded {document_type} document: {file.filename}",
+            metadata={"file_size": file_size, "document_type": document_type},
+            actor_type="customer",
+        )
+
+        await db.commit()
         await db.refresh(doc)
         return schemas.KYCDocumentResponse.model_validate(doc)
 
@@ -3348,21 +3392,18 @@ async def verify_document(
     
     document.verification_status = verification.status
     document.verification_notes = verification.notes
-    # TODO(5.1): kyc_documents.verified_by still references users.id, so the
-    # admin id would fail the commit. Set it once 5.1 retargets the column:
-    # document.verified_by = current_admin.id
+    document.verified_by = current_admin.id  # references admin_users.id
     document.verified_at = datetime.now()
     
-    # TODO(5.1): audit_logs.user_id still references users.id, so an admin id
-    # would fail the commit. Re-enable once log_audit accepts admin actors:
-    # action = models.AuditAction.DOCUMENT_VERIFIED if verification.status == "VERIFIED" else models.AuditAction.DOCUMENT_REJECTED
-    # await log_audit(
-    #     db, current_admin.id,
-    #     action,
-    #     "kyc_document",
-    #     document.id,
-    #     f"{verification.status}: {document.document_type}"
-    # )
+    action = models.AuditAction.DOCUMENT_VERIFIED if verification.status == "VERIFIED" else models.AuditAction.DOCUMENT_REJECTED
+    await log_audit(
+        db, current_admin.id,
+        action,
+        "kyc_document",
+        document.id,
+        f"{verification.status}: {document.document_type}",
+        actor_type="admin",
+    )
     
     await db.commit()
     await db.refresh(document)
@@ -3393,7 +3434,8 @@ async def change_password(
     await log_audit(
         db, current_user.id,
         models.AuditAction.PASSWORD_CHANGED,
-        description="Password changed successfully"
+        description="Password changed successfully",
+        actor_type="customer",
     )
     
     await db.commit()
@@ -3431,7 +3473,8 @@ async def update_profile(
     await log_audit(
         db, current_user.id,
         models.AuditAction.PROFILE_UPDATED,
-        description="Profile updated"
+        description="Profile updated",
+        actor_type="customer",
     )
     
     await db.commit()
@@ -3470,7 +3513,8 @@ async def change_pin(
         db, current_user.id,
         models.AuditAction.PASSWORD_CHANGED,  # We'll use same action for PIN change
         description="PIN changed successfully",
-        request=request
+        request=request,
+        actor_type="customer",
     )
     
     await db.commit()
@@ -3491,10 +3535,7 @@ async def get_security_activity(
     """Get security-related activity (logins, password changes, sessions)"""
     if current_user is None:
         return {"category": "Security", "events": []}
-    query = select(models.AuditLog).where(
-        models.AuditLog.user_id == current_user.id,
-        models.AuditLog.event_category == models.EventCategory.SECURITY
-    ).order_by(models.AuditLog.created_at.desc()).limit(limit)
+    query = _customer_audit_events(current_user.id, models.EventCategory.SECURITY).limit(limit)
     
     result = await db.execute(query)
     logs = result.scalars().all()
@@ -3507,7 +3548,7 @@ async def get_security_activity(
                 "action": log.action,
                 "severity": log.severity,
                 "description": log.description,
-                "timestamp": log.created_at.isoformat(),
+                "timestamp": log.occurred_at.isoformat(),
                 "device": f"{log.device_type or 'Unknown'} - {log.browser or 'Unknown'} on {log.os or 'Unknown'}",
                 "location": f"{log.location_city or 'Unknown'}, {log.location_country or 'Unknown'}",
                 "ip": log.ip_address or "Unknown"
@@ -3526,10 +3567,7 @@ async def get_loan_activity(
     """Get loan-related activity (applications, decisions, reviews)"""
     if current_user is None:
         return {"category": "Loan Applications", "events": []}
-    query = select(models.AuditLog).where(
-        models.AuditLog.user_id == current_user.id,
-        models.AuditLog.event_category == models.EventCategory.LOAN
-    ).order_by(models.AuditLog.created_at.desc()).limit(limit)
+    query = _customer_audit_events(current_user.id, models.EventCategory.LOAN).limit(limit)
     
     result = await db.execute(query)
     logs = result.scalars().all()
@@ -3567,9 +3605,9 @@ async def get_loan_activity(
             "action": log.action,
             "severity": log.severity,
             "description": log.description,
-            "timestamp": log.created_at.isoformat(),
+            "timestamp": log.occurred_at.isoformat(),
             "application_id": str(log.entity_id) if log.entity_id else None,
-            "extra": log.extra_data,
+            "extra": _audit_metadata(log),
             "loan_details": app_details  # The "loan form" data from DB
         })
     
@@ -3588,10 +3626,7 @@ async def get_kyc_activity(
     """Get KYC-related activity (document uploads, verifications)"""
     if current_user is None:
         return {"category": "KYC & Documents", "events": []}
-    query = select(models.AuditLog).where(
-        models.AuditLog.user_id == current_user.id,
-        models.AuditLog.event_category == models.EventCategory.KYC
-    ).order_by(models.AuditLog.created_at.desc()).limit(limit)
+    query = _customer_audit_events(current_user.id, models.EventCategory.KYC).limit(limit)
     
     result = await db.execute(query)
     logs = result.scalars().all()
@@ -3604,9 +3639,9 @@ async def get_kyc_activity(
                 "action": log.action,
                 "severity": log.severity,
                 "description": log.description,
-                "timestamp": log.created_at.isoformat(),
+                "timestamp": log.occurred_at.isoformat(),
                 "document_id": str(log.entity_id) if log.entity_id else None,
-                "document_type": log.extra_data.get("document_type") if log.extra_data else None
+                "document_type": _audit_metadata(log).get("document_type") if _audit_metadata(log) else None
             }
             for log in logs
         ]
@@ -3622,10 +3657,7 @@ async def get_payment_activity(
     """Get payment-related activity (EMI payments, schedules)"""
     if current_user is None:
         return {"category": "Payments & EMI", "events": []}
-    query = select(models.AuditLog).where(
-        models.AuditLog.user_id == current_user.id,
-        models.AuditLog.event_category == models.EventCategory.PAYMENT
-    ).order_by(models.AuditLog.created_at.desc()).limit(limit)
+    query = _customer_audit_events(current_user.id, models.EventCategory.PAYMENT).limit(limit)
     
     result = await db.execute(query)
     logs = result.scalars().all()
@@ -3638,9 +3670,9 @@ async def get_payment_activity(
                 "action": log.action,
                 "severity": log.severity,
                 "description": log.description,
-                "timestamp": log.created_at.isoformat(),
-                "amount": log.extra_data.get("amount") if log.extra_data else None,
-                "emi_number": log.extra_data.get("emi_number") if log.extra_data else None
+                "timestamp": log.occurred_at.isoformat(),
+                "amount": _audit_metadata(log).get("amount") if _audit_metadata(log) else None,
+                "emi_number": _audit_metadata(log).get("emi_number") if _audit_metadata(log) else None
             }
             for log in logs
         ]
@@ -3656,10 +3688,7 @@ async def get_profile_activity(
     """Get profile-related activity (updates, preferences, consents)"""
     if current_user is None:
         return {"category": "Profile & Settings", "events": []}
-    query = select(models.AuditLog).where(
-        models.AuditLog.user_id == current_user.id,
-        models.AuditLog.event_category == models.EventCategory.PROFILE
-    ).order_by(models.AuditLog.created_at.desc()).limit(limit)
+    query = _customer_audit_events(current_user.id, models.EventCategory.PROFILE).limit(limit)
     
     result = await db.execute(query)
     logs = result.scalars().all()
@@ -3672,7 +3701,7 @@ async def get_profile_activity(
                 "action": log.action,
                 "severity": log.severity,
                 "description": log.description,
-                "timestamp": log.created_at.isoformat()
+                "timestamp": log.occurred_at.isoformat()
             }
             for log in logs
         ]
@@ -3702,18 +3731,16 @@ async def get_activity_dashboard(
         dashboard = {}
         
         for category in categories:
-            query = select(models.AuditLog).where(
-                models.AuditLog.user_id == current_user.id,
-                models.AuditLog.event_category == category
-            ).order_by(models.AuditLog.created_at.desc()).limit(5)
+            query = _customer_audit_events(current_user.id, category).limit(5)
             
             result = await db.execute(query)
             logs = result.scalars().all()
             
             # Count total for this category
-            count_query = select(func.count(models.AuditLog.id)).where(
-                models.AuditLog.user_id == current_user.id,
-                models.AuditLog.event_category == category
+            count_query = select(func.count(models.AuditEvent.seq)).where(
+                models.AuditEvent.actor_type == "customer",
+                models.AuditEvent.actor_id == current_user.id,
+                models.AuditEvent.category == category
             )
             count_result = await db.execute(count_query)
             total = count_result.scalar()
@@ -3725,17 +3752,16 @@ async def get_activity_dashboard(
                         "action": log.action,
                         "description": log.description,
                         "severity": log.severity,
-                        "timestamp": log.created_at.isoformat()
+                        "timestamp": log.occurred_at.isoformat()
                     }
                     for log in logs
                 ]
             }
         
         # Get last login
-        last_login_query = select(models.AuditLog).where(
-            models.AuditLog.user_id == current_user.id,
-            models.AuditLog.action == models.AuditAction.LOGIN_SUCCESS
-        ).order_by(models.AuditLog.created_at.desc()).limit(1)
+        last_login_query = _customer_audit_events(current_user.id).where(
+            models.AuditEvent.action == models.AuditAction.LOGIN_SUCCESS
+        ).limit(1)
         
         last_login_result = await db.execute(last_login_query)
         last_login = last_login_result.scalars().first()
@@ -3750,7 +3776,7 @@ async def get_activity_dashboard(
         
         return {
             "user_id": str(current_user.id),
-            "last_login": last_login.created_at.isoformat() if last_login else None,
+            "last_login": last_login.occurred_at.isoformat() if last_login else None,
             "last_login_location": f"{last_login.location_city}, {last_login.location_country}" if last_login else None,
             "active_sessions": active_sessions,
             "categories": dashboard
@@ -3806,7 +3832,8 @@ async def terminate_session(
         entity_type="session",
         entity_id=sess_uuid,
         description="Session terminated remotely",
-        request=request
+        request=request,
+        actor_type="customer",
     )
     
     await db.commit()
@@ -4062,6 +4089,7 @@ async def link_previous_document(
         verified_at=datetime.utcnow()
     )
     db.add(new_doc)
+    await db.flush()  # assigns new_doc.id for the audit event
     
     # Update KYC tracking
     kyc_tracking.step_1_documents = "IN_PROGRESS"
@@ -4080,7 +4108,8 @@ async def link_previous_document(
             "source_document_id": str(source_doc.id),
             "source_application_id": str(source_doc.application_id),
             "reused": True
-        }
+        },
+        actor_type="customer",
     )
     
     await db.commit()
@@ -4193,6 +4222,7 @@ async def upload_kyc_document(
         verification_status="PENDING"
     )
     db.add(doc)
+    await db.flush()  # assigns doc.id for the audit event
     
     # Update KYC tracking
     kyc_tracking.step_1_documents = "IN_PROGRESS"
@@ -4207,7 +4237,8 @@ async def upload_kyc_document(
         entity_type="kyc_document",
         entity_id=doc.id,
         description=f"Uploaded {document_category} document for KYC",
-        metadata={"file_size": file_size, "file_type": file.content_type}
+        metadata={"file_size": file_size, "file_type": file.content_type},
+        actor_type="customer",
     )
     
     await db.commit()
@@ -4274,7 +4305,8 @@ async def delete_kyc_document(
         entity_type="kyc_document",
         entity_id=document.id,
         description=f"Deleted {document.document_type} document from KYC",
-        metadata={"file_name": document.file_name}
+        metadata={"file_name": document.file_name},
+        actor_type="customer",
     )
     
     # Delete from database
@@ -4357,6 +4389,7 @@ async def submit_bank_details(
         account_type=bank_data.account_type
     )
     db.add(bank_details)
+    await db.flush()  # assigns bank_details.id for the audit event
     
     # Update KYC tracking
     kyc_tracking.step_2_bank_details = "COMPLETED"
@@ -4368,7 +4401,8 @@ async def submit_bank_details(
         entity_type="bank_account",
         entity_id=bank_details.id,
         description=f"Bank details submitted for loan application",
-        request=request
+        request=request,
+        actor_type="customer",
     )
     
     await db.commit()
@@ -4788,16 +4822,17 @@ async def create_admin_bank_details(
     """
     new_bank = models.AdminBankDetails(**bank_data.model_dump())
     db.add(new_bank)
+    await db.flush()  # assigns new_bank.id for the audit event
     
-    # TODO(5.1): audit_logs.user_id still references users.id, so an admin id
-    # would fail the commit. Re-enable once log_audit accepts admin actors:
-    # await log_audit(
-    #     db, current_admin.id,
-    #     models.AuditAction.ADMIN_BANK_ADDED,
-    #     entity_type="admin_bank",
-    #     description=f"Added admin bank: {bank_data.bank_name}",
-    #     metadata={"bank_name": bank_data.bank_name}
-    # )
+    await log_audit(
+        db, current_admin.id,
+        models.AuditAction.ADMIN_BANK_ADDED,
+        entity_type="admin_bank",
+        entity_id=new_bank.id,
+        description=f"Added admin bank: {bank_data.bank_name}",
+        metadata={"bank_name": bank_data.bank_name},
+        actor_type="admin",
+    )
     
     await db.commit()
     await db.refresh(new_bank)
@@ -4823,15 +4858,14 @@ async def update_admin_bank_details(
     for field, value in bank_data.model_dump().items():
         setattr(bank, field, value)
         
-    # TODO(5.1): audit_logs.user_id still references users.id, so an admin id
-    # would fail the commit. Re-enable once log_audit accepts admin actors:
-    # await log_audit(
-    #     db, current_admin.id,
-    #     models.AuditAction.ADMIN_BANK_UPDATED,
-    #     entity_type="admin_bank",
-    #     entity_id=bank.id,
-    #     description=f"Updated admin bank: {bank.bank_name}"
-    # )
+    await log_audit(
+        db, current_admin.id,
+        models.AuditAction.ADMIN_BANK_UPDATED,
+        entity_type="admin_bank",
+        entity_id=bank.id,
+        description=f"Updated admin bank: {bank.bank_name}",
+        actor_type="admin",
+    )
     
     await db.commit()
     await db.refresh(bank)
@@ -4893,7 +4927,8 @@ async def sign_loan_agreement(
         entity_type="loan_agreement",
         entity_id=agreement.id,
         description="Loan agreement signed digitally",
-        request=request
+        request=request,
+        actor_type="customer",
     )
     
     await db.commit()
@@ -4966,7 +5001,8 @@ async def complete_kyc(
         entity_type="kyc_status",
         entity_id=kyc_tracking.id,
         description="KYC process completed - eligible for disbursement",
-        request=request
+        request=request,
+        actor_type="customer",
     )
     
     await db.commit()
@@ -6049,7 +6085,8 @@ async def verify_document_admin(
         entity_type="kyc_document",
         entity_id=document.id,
         description=f"Document {status.upper()}: {document.document_type}",
-        metadata={"notes": notes, "verified_count": verified_count}
+        metadata={"notes": notes, "verified_count": verified_count},
+        actor_type="admin",
     )
     
     await db.commit()
