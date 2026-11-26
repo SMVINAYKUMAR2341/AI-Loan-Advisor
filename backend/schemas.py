@@ -177,8 +177,9 @@ class LoanApplicationResponse(BaseModel):
     tracking_id: Optional[str] = None
     created_at: datetime
     
-    # ML Decision
-    decision: str  # APPROVED, REJECTED, PENDING_REVIEW
+    # Decision derived from lifecycle_status (app/lifecycle.py decision_for)
+    decision: str  # APPROVED, REJECTED, PENDING_REVIEW (DOCUMENTS_REQUIRED, DISBURSED later)
+    lifecycle_status: Optional[str] = None
     decision_reason: str
     approval_probability: float  # 0-100 (display scaled)
     
@@ -212,7 +213,8 @@ class ApplicationListItem(BaseModel):
     customer_id: Optional[str] = None
     loan_amount: float
     loan_purpose: str
-    decision: str
+    decision: str  # derived from lifecycle_status
+    lifecycle_status: Optional[str] = None
     approval_probability: float
     created_at: datetime
     reviewed: bool = False
@@ -233,8 +235,9 @@ class ApplicationDetailResponse(BaseModel):
     # ML Input Features
     features: Dict[str, Any]
     
-    # ML Outputs
+    # ML Outputs (decision derived from lifecycle_status)
     decision: str
+    lifecycle_status: Optional[str] = None
     decision_reason: str
     approval_probability: float
     ml_probability: float
