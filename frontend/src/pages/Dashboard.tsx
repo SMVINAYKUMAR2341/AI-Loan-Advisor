@@ -3,6 +3,7 @@ import type { ComponentType, InputHTMLAttributes, ReactNode } from "react";
 import { API_BASE_URL } from "../services/api";
 import { useNavigate } from "react-router-dom";
 import { SmokeyBackground } from "@/components/ui/login-form";
+import { LifecycleTimeline } from "@/components/LifecycleTimeline";
 
 // Profile Components (used in Security & Settings)
 import { ProfileOverview } from "@/components/profile/ProfileOverview";
@@ -55,7 +56,7 @@ interface LoanAdvisorResult {
 interface LoanApplicationItem {
     id: string; loan_amount: number; loan_purpose: string; decision: string; status: string;
     interest_rate: number; approval_probability: number; created_at: string;
-    tracking_id?: string; kyc_status?: string; emi?: number; tenure?: number;
+    tracking_id?: string; kyc_status?: string; emi?: number; tenure?: number; lifecycle_status?: string | null;
 }
 interface DisbursementItem {
     id: string; application_id: string; amount: number; transaction_ref: string;
@@ -120,6 +121,10 @@ const authFetch = (path: string, init: RequestInit = {}) =>
             ...(init.headers || {}),
         },
     });
+
+/** GET /loan-applications/{id}/timeline for the application details modal (module level, so its identity is stable). */
+const requestApplicationTimeline = (applicationId: string) =>
+    authFetch(`/loan-applications/${encodeURIComponent(applicationId)}/timeline`);
 
 /** A random UUID (v4) for the Idempotency-Key header. crypto.randomUUID exists only in secure contexts (HTTPS, localhost). */
 const newIdempotencyKey = (): string => {
@@ -4368,6 +4373,13 @@ export default function Dashboard() {
                                     </span>
                                 </div>
                             )}
+
+                            {/* Lifecycle timeline, loaded when the modal opens */}
+                            <LifecycleTimeline
+                                applicationId={viewingApplication.id}
+                                currentStatus={viewingApplication.lifecycle_status}
+                                request={requestApplicationTimeline}
+                            />
 
                             {/* Actions */}
                             <div className="flex gap-3 pt-4 border-t border-white/10">

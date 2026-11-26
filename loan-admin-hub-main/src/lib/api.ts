@@ -56,6 +56,31 @@ export async function downloadFile(endpoint: string, filename: string) {
     document.body.removeChild(a);
 }
 
+/** One event of GET /admin/applications/{id}/timeline, oldest first. */
+export interface AdminLifecycleEvent {
+    id: string;
+    seq: number;
+    event_type: string;
+    from_status: string | null;
+    to_status: string;
+    /** "customer", "admin" or "system". */
+    actor_type: string;
+    actor_id: string | null;
+    reason: string | null;
+    occurred_at: string | null;
+    details: Record<string, unknown>;
+}
+
+/** Body of GET /admin/applications/{id}/timeline. */
+export interface AdminLifecycleTimeline {
+    application_id: string;
+    tracking_id: string;
+    lifecycle_status: string | null;
+    decision: string | null;
+    lifecycle_updated_at: string | null;
+    events: AdminLifecycleEvent[];
+}
+
 // Admin API endpoints
 export const adminApi = {
     // Auth
@@ -101,6 +126,9 @@ export const adminApi = {
 
     getApplicationFullDetails: (id: string) =>
         apiFetch<any>(`/admin/applications/${id}/details`),
+
+    getTimeline: (id: string) =>
+        apiFetch<AdminLifecycleTimeline>(`/admin/applications/${encodeURIComponent(id)}/timeline`),
 
     updateApplicationDecision: (id: string, decision: string, justification: string) =>
         apiFetch<{ message: string; decision: string; application_id: string }>(

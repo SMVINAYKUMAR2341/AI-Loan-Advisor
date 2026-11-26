@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { adminApi } from '@/lib/api';
 import { useToast } from '@/hooks/use-toast';
+import { LifecycleStatusBadge, LifecycleTimelineCard } from '@/components/loans/LifecycleTimelineCard';
 
 const formatCurrency = (value: number) => {
     return new Intl.NumberFormat('en-IN', {
@@ -171,6 +172,9 @@ export default function LoanDetails() {
     }
 
     const { application, customer, prediction, documents, officer_review, agreement } = data;
+    // The decision is derived from the lifecycle status; show it only when it adds something (e.g. APPROVED during KYC).
+    const lifecycleStatus: string | undefined = application?.lifecycle_status;
+    const showDecisionBadge = !lifecycleStatus || prediction?.decision !== lifecycleStatus;
 
     return (
         <AdminLayout>
@@ -191,9 +195,16 @@ export default function LoanDetails() {
                             <p className="text-gray-400 text-sm">ID: {application?.tracking_id || application?.id}</p>
                         </div>
                     </div>
-                    <Badge className={`text-sm px-4 py-2 ${getStatusColor(prediction?.decision)}`}>
-                        {prediction?.decision || 'PENDING'}
-                    </Badge>
+                    <div className="flex flex-wrap items-center justify-end gap-2">
+                        {lifecycleStatus && (
+                            <LifecycleStatusBadge status={lifecycleStatus} className="text-sm px-4 py-2" />
+                        )}
+                        {showDecisionBadge && (
+                            <Badge className={`text-sm px-4 py-2 ${getStatusColor(prediction?.decision)}`} title="Decision">
+                                {prediction?.decision || 'PENDING'}
+                            </Badge>
+                        )}
+                    </div>
                 </div>
 
                 <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
@@ -348,6 +359,9 @@ export default function LoanDetails() {
                                 )}
                             </CardContent>
                         </Card>
+
+                        {/* Lifecycle Timeline */}
+                        <LifecycleTimelineCard applicationId={id!} refreshKey={application?.lifecycle_updated_at} />
                     </div>
 
                     {/* Right Column - Actions */}
