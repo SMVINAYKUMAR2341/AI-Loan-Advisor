@@ -484,6 +484,30 @@ class DeletionRequest(Base):
     reviewer = relationship("AdminUser", foreign_keys=[reviewed_by])
 
 
+class ReportQrToken(Base):
+    """
+    Share link of a loan analysis report, issued by the report QR endpoint (bugfix 2.7).
+    Only the SHA-256 of the random token is stored. ``GET /shared-report/{token}``
+    accepts the token until ``expires_at`` (REPORT_QR_TTL_MINUTES after issue)
+    unless ``revoked_at`` is set. app/core/schema_patches.py has the same DDL.
+    """
+    __tablename__ = "report_qr_tokens"
+    __table_args__ = (
+        CheckConstraint("token_hash ~ '^[0-9a-f]{64}$'", name="ck_report_qr_tokens_token_hash"),
+        Index("ix_report_qr_tokens_application", "application_id"),
+    )
+
+    token_hash = Column(CHAR(64), primary_key=True)
+    application_id = Column(
+        UUID(as_uuid=True), ForeignKey("loan_applications.id", ondelete="CASCADE"), nullable=False
+    )
+    # The customer who issued the link (the application's owner).
+    user_id = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    expires_at = Column(DateTime(timezone=True), nullable=False)
+    revoked_at = Column(DateTime(timezone=True), nullable=True)
+
+
 class AuditLog(Base):
     """
     Legacy audit trail, kept with its rows. The application no longer writes

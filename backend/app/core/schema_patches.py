@@ -746,6 +746,39 @@ async def _make_predictions_and_reviews_append_only(conn: AsyncConnection) -> No
             logger.info("Created trigger %s on %s", name, table)
 
 
+REPORT_QR_TOKENS_TABLE = "report_qr_tokens"
+
+# Must match models.ReportQrToken. ``create_all`` creates the table first on
+# startup; these statements keep its DDL with the other schema changes.
+REPORT_QR_TOKENS_DDL = """
+    CREATE TABLE IF NOT EXISTS report_qr_tokens (
+        token_hash char(64) PRIMARY KEY,
+        application_id uuid NOT NULL REFERENCES loan_applications (id) ON DELETE CASCADE,
+        user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        expires_at timestamptz NOT NULL,
+        revoked_at timestamptz,
+        CONSTRAINT ck_report_qr_tokens_token_hash CHECK (token_hash ~ '^[0-9a-f]{64}$')
+    )
+"""
+
+REPORT_QR_TOKENS_INDEXES = (
+    ("ix_report_qr_tokens_application",
+     "CREATE INDEX IF NOT EXISTS ix_report_qr_tokens_application ON report_qr_tokens (application_id)"),
+)
+
+
+async def _create_report_qr_tokens(conn: AsyncConnection) -> None:
+    """``report_qr_tokens``: report share tokens, stored hashed with an expiry (bugfix 2.7)."""
+    if not await _relation_exists(conn, REPORT_QR_TOKENS_TABLE):
+        await conn.execute(text(REPORT_QR_TOKENS_DDL))
+        logger.info("Created table %s", REPORT_QR_TOKENS_TABLE)
+    for name, ddl in REPORT_QR_TOKENS_INDEXES:
+        if not await _index_exists(conn, name):
+            await conn.execute(text(ddl))
+            logger.info("Created index %s", name)
+
+
 # Applied in order. Append new patches at the end.
 PATCHES = (
     _add_loan_application_idempotency,
@@ -755,6 +788,7 @@ PATCHES = (
     _create_docs_lifecycle_events,
     _add_loan_application_lifecycle_status,
     _make_predictions_and_reviews_append_only,
+    _create_report_qr_tokens,
 )
 
 

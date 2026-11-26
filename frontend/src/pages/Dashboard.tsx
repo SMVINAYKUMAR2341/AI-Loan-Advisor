@@ -141,6 +141,14 @@ const errorDetail = async (res: Response, fallback: string) => {
     return (body && body.detail) || fallback;
 };
 
+/** Readable text for a failed report download or report QR request (`action` completes "Could not ..."). */
+const reportFailureMessage = (status: number, action: string) => {
+    if (status === 401) return `Your session has expired. Please log in again to ${action}.`;
+    if (status === 404) return 'Report not found. This application may belong to another account.';
+    return `Could not ${action}. Please try again.`;
+};
+const REPORT_NETWORK_ERROR = 'Could not reach the server. Check your connection and try again.';
+
 const asArray = <T,>(value: unknown): T[] => (Array.isArray(value) ? value : []);
 const num = (value: unknown) => (typeof value === 'number' && isFinite(value) ? value : Number(value) || 0);
 
@@ -282,6 +290,8 @@ export default function Dashboard() {
     const [showCoApplicant, setShowCoApplicant] = useState(false);
     const [qrCodeUrl, setQrCodeUrl] = useState<string | null>(null);
     const [showQrCode, setShowQrCode] = useState(false);
+    // Failure of the report download or QR request, shown only on that application's results.
+    const [reportError, setReportError] = useState<{ appId: string; message: string } | null>(null);
 
     // Loans, disbursements, repayments
     const [loanApplications, setLoanApplications] = useState<LoanApplicationItem[]>([]);
@@ -632,13 +642,17 @@ export default function Dashboard() {
 
     const handleDownloadReport = async (appId: string) => {
         if (!appId) return;
+        setReportError(null);
         try {
             const res = await authFetch(`/loan-application/${appId}/report`);
-            if (!res.ok) throw new Error('report failed');
+            if (!res.ok) {
+                setReportError({ appId, message: reportFailureMessage(res.status, 'download the report') });
+                return;
+            }
             downloadBlob(await res.blob(), `Loan_Report_${appId.slice(-6)}.pdf`);
         } catch (error) {
             console.error("Error downloading report:", error);
-            alert("Could not generate report. Please try again.");
+            setReportError({ appId, message: REPORT_NETWORK_ERROR });
         }
     };
 
@@ -662,15 +676,19 @@ export default function Dashboard() {
 
     const handleGenerateQRCode = async (appId: string) => {
         if (!appId) return;
+        setReportError(null);
         try {
             const res = await authFetch(`/loan-application/${appId}/report-qr`);
-            if (!res.ok) throw new Error('qr failed');
+            if (!res.ok) {
+                setReportError({ appId, message: reportFailureMessage(res.status, 'create the QR code') });
+                return;
+            }
             if (qrCodeUrl) window.URL.revokeObjectURL(qrCodeUrl);
             setQrCodeUrl(window.URL.createObjectURL(await res.blob()));
             setShowQrCode(true);
         } catch (error) {
             console.error("Error generating QR code:", error);
-            alert("Could not generate QR code. Please try again.");
+            setReportError({ appId, message: REPORT_NETWORK_ERROR });
         }
     };
 
@@ -1998,6 +2016,7 @@ export default function Dashboard() {
                                 setAdvisorResult(null);
                                 setKycStatus(null);
                                 setKycStep(1);
+                                setReportError(null);
                                 resetQrCode();
                             }}
                             className="flex-1 py-4 bg-gray-700 hover:bg-gray-600 rounded-xl text-white font-semibold transition"
@@ -2012,6 +2031,13 @@ export default function Dashboard() {
                             Download Report
                         </button>
                     </div>
+
+                    {reportError && reportError.appId === advisorResult.application_id && (
+                        <div role="alert" className="mt-4 p-4 bg-red-900/30 border border-red-500/30 rounded-xl flex items-center gap-3">
+                            <AlertCircle className="w-5 h-5 text-red-400 flex-shrink-0" />
+                            <p className="text-red-300">{reportError.message}</p>
+                        </div>
+                    )}
 
                     {/* QR Code Section */}
                     <div className="mt-6 p-6 bg-gray-800/50 rounded-2xl border border-gray-700">
