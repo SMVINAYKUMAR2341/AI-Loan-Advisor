@@ -1,54 +1,30 @@
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession
 from sqlalchemy.orm import sessionmaker, declarative_base
-import os
 from dotenv import load_dotenv
 import logging
 
+from app.core.settings import ENV_FILE, get_database_settings
+
 logger = logging.getLogger(__name__)
 
-# Load environment variables from .env file
-load_dotenv()
+# Settings read backend/.env themselves. Modules that still read os.environ
+# directly (officer_review_schema, chatbot_model, the Cloudinary client) need
+# the .env values there as well. Variables that are already set, even to an
+# empty value, are never overridden.
+load_dotenv(ENV_FILE)
 
-# Database configuration
-DATABASE_URL = os.getenv("DATABASE_URL")
+# Database configuration: DATABASE_URL, or the Cloud SQL DB_* variables, plus
+# pool tuning. Raises ConfigError when no connection is configured.
+db_settings = get_database_settings()
+DATABASE_URL = db_settings.sqlalchemy_url
 
-# Cloud Run + Cloud SQL configuration
-if not DATABASE_URL:
-    db_user = os.getenv("DB_USER", "loan_app_user")
-    db_password = os.getenv("DB_PASSWORD")
-    db_name = os.getenv("DB_NAME", "loan_app_db")
-    cloud_sql_connection = os.getenv("CLOUD_SQL_CONNECTION")
-
-    if not db_password:
-        raise RuntimeError("DB_PASSWORD is not configured")
-
-    if not cloud_sql_connection:
-        raise RuntimeError("CLOUD_SQL_CONNECTION is not configured")
-
-    DATABASE_URL = (
-        f"postgresql+asyncpg://{db_user}:{db_password}@/{db_name}"
-        f"?host=/cloudsql/{cloud_sql_connection}"
-    )
-
-# Fix for asyncpg when using sslmode in DATABASE_URL
-if DATABASE_URL and "sslmode=" in DATABASE_URL:
-    DATABASE_URL = DATABASE_URL.replace("sslmode=require", "ssl=require")
-
-def _get_int_env(name: str, default: int, min_value: int = 1) -> int:
-    raw_value = os.getenv(name, str(default))
-    try:
-        return max(min_value, int(raw_value))
-    except ValueError:
-        logger.warning("Invalid %s=%s. Falling back to %s", name, raw_value, default)
-        return default
-
-db_pool_size = _get_int_env("DB_POOL_SIZE", 40)
-db_max_overflow = _get_int_env("DB_MAX_OVERFLOW", 80, min_value=0)
-db_pool_timeout = _get_int_env("DB_POOL_TIMEOUT", 30)
-db_pool_recycle = _get_int_env("DB_POOL_RECYCLE", 1800)
-db_command_timeout = _get_int_env("DB_COMMAND_TIMEOUT", 60)
-db_connect_timeout = _get_int_env("DB_CONNECT_TIMEOUT", 30)
-db_use_pgbouncer = os.getenv("DB_USE_PGBOUNCER", "false").lower() == "true"
+db_pool_size = db_settings.db_pool_size
+db_max_overflow = db_settings.db_max_overflow
+db_pool_timeout = db_settings.db_pool_timeout
+db_pool_recycle = db_settings.db_pool_recycle
+db_command_timeout = db_settings.db_command_timeout
+db_connect_timeout = db_settings.db_connect_timeout
+db_use_pgbouncer = db_settings.db_use_pgbouncer
 
 connect_args = {
     "server_settings": {

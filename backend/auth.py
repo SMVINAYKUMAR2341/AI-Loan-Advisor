@@ -6,7 +6,6 @@ Authentication Module with JWT Support
 - Role-based access control (customer, bank_officer)
 """
 
-import os
 from datetime import datetime, timedelta
 from typing import Optional, List
 
@@ -18,16 +17,19 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 
 from database import get_db
+from app.core.settings import get_settings
 
 
 # =============================================================================
 # CONFIGURATION
 # =============================================================================
 
-# JWT Settings - In production, use environment variables
-SECRET_KEY = os.getenv("JWT_SECRET_KEY", "your-super-secret-key-change-in-production-32chars")
+# JWT settings. Outside ENVIRONMENT=test, Settings refuses to load without a
+# JWT_SECRET_KEY of at least 32 characters; there is no default secret.
+_settings = get_settings()
+SECRET_KEY = _settings.jwt_secret_key
 ALGORITHM = "HS256"
-ACCESS_TOKEN_EXPIRE_MINUTES = 2880  # 48 hours for customers
+ACCESS_TOKEN_EXPIRE_MINUTES = _settings.access_token_expire_minutes  # 2880 (48 hours) for customers
 ADMIN_TOKEN_EXPIRE_MINUTES = 525600  # 1 year for admin - demo/hackathon purposes
 
 # Password hashing - using pbkdf2_sha256 (no password length limit, unlike bcrypt)
