@@ -76,8 +76,9 @@ interface KYCStatus {
     can_proceed_to_disbursement: boolean; documents: KYCDocumentItem[];
 }
 interface ReusableDocument { id: string; document_type: string; verified_at?: string | null }
-interface AdminBank {
-    id: string; bank_name: string; account_holder_name: string; account_number: string; ifsc_code: string; branch_name?: string;
+/** Lender account the customer repays into, from GET /lender/repayment-account. */
+interface LenderRepaymentAccount {
+    bank_name: string; account_holder_name: string; account_number: string; ifsc_code: string; branch_name?: string | null;
 }
 interface LoanAgreement {
     id: string; loan_amount: number; interest_rate: number; tenure_months: number; emi_amount: number;
@@ -301,7 +302,7 @@ export default function Dashboard() {
     const [agreementConsent, setAgreementConsent] = useState(false);
     const [signatureText, setSignatureText] = useState<string>("");
     const [signingInProgress, setSigningInProgress] = useState(false);
-    const [adminBanks, setAdminBanks] = useState<AdminBank[]>([]);
+    const [repaymentAccount, setRepaymentAccount] = useState<LenderRepaymentAccount | null>(null);
     const [userDocuments, setUserDocuments] = useState<KYCDocumentItem[]>([]);
     const [userDocumentsLoading, setUserDocumentsLoading] = useState(false);
 
@@ -352,7 +353,15 @@ export default function Dashboard() {
     const fetchDisbursements = () => loadList<DisbursementItem>('/disbursements/me', setDisbursements);
     const fetchNotifications = () => loadList<NotificationItem>('/notifications/me', setNotifications, setNotificationsLoading);
     const fetchTickets = () => loadList<Ticket>('/tickets', setTickets, setTicketsLoading);
-    const fetchAdminBanks = () => loadList<AdminBank>('/admin/bank-details', setAdminBanks);
+    /** The lender's repayment account; stays hidden when none is configured (404). */
+    const fetchRepaymentAccount = async () => {
+        try {
+            const res = await authFetch('/lender/repayment-account');
+            setRepaymentAccount(res.ok ? await res.json() : null);
+        } catch (error) {
+            console.error('Failed to fetch /lender/repayment-account:', error);
+        }
+    };
 
     /** Documents across all of the user's applications, newest first. */
     const fetchUserDocuments = async (apps: LoanApplicationItem[]) => {
@@ -974,7 +983,7 @@ export default function Dashboard() {
             case "loans":
                 fetchLoanApplications();
                 fetchDisbursements();
-                fetchAdminBanks();
+                fetchRepaymentAccount();
                 break;
             case "repayments":
                 fetchRepayments();
@@ -2754,29 +2763,27 @@ export default function Dashboard() {
                                             </div>
                                         </div>
 
-                                        {/* Admin Bank Details (Dark Emerald Theme) */}
-                                        {adminBanks.length > 0 && (
+                                        {/* Lender repayment account (Dark Emerald Theme) */}
+                                        {repaymentAccount && (
                                             <div className="p-6 bg-emerald-950/20 rounded-xl border border-emerald-500/20 space-y-4 shadow-[inset_0_0_20px_rgba(16,185,129,0.05)]">
                                                 <h5 className="font-bold text-emerald-400 flex items-center gap-2">
                                                     <Landmark className="w-5 h-5" />
                                                     Official Disbursement Accounts
                                                 </h5>
                                                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                                                    {adminBanks.map(bank => (
-                                                        <div key={bank.id} className="p-4 bg-[#0f172a] rounded-xl border border-emerald-500/10 hover:border-emerald-500/30 transition-all shadow-lg group">
-                                                            <p className="font-bold text-emerald-400 mb-2 group-hover:text-white transition-colors">{bank.bank_name}</p>
-                                                            <div className="space-y-1">
-                                                                <div className="flex justify-between text-[11px]">
-                                                                    <span className="text-gray-500 uppercase font-bold">A/C Number</span>
-                                                                    <span className="text-gray-200 font-mono tracking-wider">{bank.account_number}</span>
-                                                                </div>
-                                                                <div className="flex justify-between text-[11px]">
-                                                                    <span className="text-gray-500 uppercase font-bold">IFSC Code</span>
-                                                                    <span className="text-gray-200 font-mono tracking-wider">{bank.ifsc_code}</span>
-                                                                </div>
+                                                    <div className="p-4 bg-[#0f172a] rounded-xl border border-emerald-500/10 hover:border-emerald-500/30 transition-all shadow-lg group">
+                                                        <p className="font-bold text-emerald-400 mb-2 group-hover:text-white transition-colors">{repaymentAccount.bank_name}</p>
+                                                        <div className="space-y-1">
+                                                            <div className="flex justify-between text-[11px]">
+                                                                <span className="text-gray-500 uppercase font-bold">A/C Number</span>
+                                                                <span className="text-gray-200 font-mono tracking-wider">{repaymentAccount.account_number}</span>
+                                                            </div>
+                                                            <div className="flex justify-between text-[11px]">
+                                                                <span className="text-gray-500 uppercase font-bold">IFSC Code</span>
+                                                                <span className="text-gray-200 font-mono tracking-wider">{repaymentAccount.ifsc_code}</span>
                                                             </div>
                                                         </div>
-                                                    ))}
+                                                    </div>
                                                 </div>
                                                 <p className="text-[10px] text-emerald-500/60 italic font-medium flex items-center gap-2">
                                                     <ShieldCheck className="w-3 h-3" />
