@@ -29,7 +29,6 @@ import schemas
 import database
 from database import get_db
 import auth
-import report_generator
 import officer_review_schema
 from app.core.idempotency import (
     IDEMPOTENCY_KEY_HEADER,
@@ -40,6 +39,7 @@ from app.core.idempotency import (
 from app.core.schema_patches import apply_schema_patches
 from app.core.audit import append_audit_event
 from app import lifecycle
+from app import reports
 from starlette.concurrency import run_in_threadpool
 
 logger = logging.getLogger(__name__)
@@ -5280,137 +5280,42 @@ async def complete_kyc(
         "next_step": "Disbursement will be processed within 24-48 hours"
     }
 
-@app.get("/loan-application/{application_id}/report")
-async def get_loan_report(application_id: str, db: AsyncSession = Depends(database.get_db)):
-    """Generate and download PDF report for a loan application"""
+
+def render_loan_report(application) -> bytes:
+    """The application's report PDF from the shared builder; a generator failure answers 500."""
     try:
-        # Fetch Application with User details
-        query = select(models.LoanApplication).where(models.LoanApplication.id == application_id)
-        result = await db.execute(query)
-        application = result.scalars().first()
-        
-        if not application:
-            raise HTTPException(status_code=404, detail="Application not found")
-            
-        # Fetch User data for name/email (if linked) - Application object has user_id
-        # We can construct a simple object or fetch the user relation if lazy loading is not issue
-        # Ideally, eagerly load 'user' and 'prediction'
-        # Re-query with joined load
-        from sqlalchemy.orm import selectinload
-        query = select(models.LoanApplication).options(
-            selectinload(models.LoanApplication.user),
-            selectinload(models.LoanApplication.prediction)
-        ).where(models.LoanApplication.id == application_id)
-        
-        result = await db.execute(query)
-        application = result.scalars().first()
-        
-        if not application.prediction:
-            raise HTTPException(status_code=400, detail="Loan analysis not yet completed for this application")
-
-        # Map Prediction DB object to the dictionary format expected by generator
-        # The generator expects: loan_details, decision, approval_probability, interest_rate, emi, explanations
-        
-        pred = application.prediction
-        
-        # Calculate total interest
-        total_interest = (pred.total_repayment or 0) - (application.loan_amount or 0)
-        
-        # Calculate income ratios from real application data
-        monthly_income = application.monthly_income or 50000
-        monthly_debt = application.monthly_debt_payments or 0
-        emi_to_income = (pred.emi / monthly_income * 100) if monthly_income > 0 and pred.emi else 0
-        debt_to_income = ((monthly_debt + (pred.emi or 0)) / monthly_income * 100) if monthly_income > 0 else 0
-        
-        # Calculate credit score using CIBIL-standard weighted factors
-        # This matches the CreditScoreEstimator in loan_advisor.py
-        from loan_advisor import CreditScoreEstimator
-        
-        # Build profile for credit score calculation
-        credit_profile = {
-            'monthly_income': monthly_income,
-            'debt_to_income_ratio': monthly_debt / monthly_income if monthly_income > 0 else 0.5,
-            'employment_status': application.employment_status or 'Employed',
-            'job_tenure': application.job_tenure or 2,
-            'experience': application.experience or 5,
-            'age': application.age or 30,
-            'home_ownership_status': application.home_ownership_status or 'Rent',
-            'education_level': application.education_level or 'Bachelor',
-        }
-        
-        credit_min, credit_max, credit_rating = CreditScoreEstimator.estimate(credit_profile)
-        credit_score = (credit_min + credit_max) // 2  # Use midpoint for display
-        
-        # Helper to safely get nested dicts if stored as such, or reconstruct
-        analysis_result = {
-            "decision": lifecycle.decision_for(application.lifecycle_status, pred.decision),
-            "decision_reason": pred.decision_reason,
-            "approval_probability": pred.approval_probability,
-            "loan_details": {
-                "amount": application.loan_amount,
-                "duration_years": application.loan_duration // 12 if application.loan_duration else 0
-            },
-            "loan_purpose": application.loan_purpose,
-            "interest_rate": {"annual": pred.interest_rate},
-            "emi": {
-                "monthly": pred.emi,
-                "total_repayment": pred.total_repayment,
-                "total_interest": total_interest,
-            },
-            "income_analysis": {
-                "monthly_income": monthly_income,
-                "emi_to_income_ratio": emi_to_income,
-                "debt_to_income_ratio": debt_to_income,
-            },
-            "credit_score": {
-                "score": credit_score,
-                "rating": credit_rating,
-            },
-            "explanations": pred.shap_summary if pred.shap_summary else []
-        }
-        
-        # Create a helper object for User details since generator expects 'application.full_name' etc
-        class AppContext:
-            def __init__(self, app_obj):
-                u = app_obj.user
-                self.full_name = f"{u.first_name} {u.last_name}" if u.first_name else "Valued Customer"
-                self.email = u.email
-                self.mobile_number = u.mobile_number
-                self.id = str(app_obj.id)
-                self.loan_amount = app_obj.loan_amount
-                self.monthly_income = app_obj.monthly_income
-                self.loan_purpose = app_obj.loan_purpose
-                self.employment_status = app_obj.employment_status
-                self.loan_duration = app_obj.loan_duration
-                self.date_of_birth = u.date_of_birth
-                self.gender = u.gender or app_obj.gender
-                self.age = app_obj.age
-                self.address = f"{u.address_line1 or ''}, {u.city or ''}, {u.state or ''} - {u.pincode or ''}" if u.address_line1 else None
-                self.pan_number = u.pan_number
-                self.customer_id = u.customer_id
-                self.kyc_verified = u.kyc_verified
-
-        app_context = AppContext(application)
-        
-        # Generate PDF
-        pdf_bytes = report_generator.generate_loan_report_pdf(app_context, analysis_result)
-        
-        # Return as downloadable file
-        return Response(
-            # Using bytes directly.
-            content=bytes(pdf_bytes),
-            media_type="application/pdf",
-            headers={
-                "Content-Disposition": f"attachment; filename=Loan_Report_{application.user.customer_id}.pdf"
-            }
+        return reports.render_report_pdf(application)
+    except Exception:
+        logger.exception("Loan report generation failed for application %s", application.id)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="The loan report could not be generated. Please try again.",
         )
 
-    except Exception as e:
-        print(f"Report Generation Error: {e}")
-        # traceback
-        import traceback
-        traceback.print_exc()
-        raise HTTPException(status_code=500, detail=str(e))
+
+@app.get("/loan-application/{application_id}/report")
+async def get_loan_report(
+    application_id: UUID,
+    current_user: models.User = Depends(auth.get_current_user),
+    db: AsyncSession = Depends(database.get_db),
+):
+    """Download the loan analysis report PDF of one of the customer's own applications.
+
+    401 without a customer token; 404 for an application of another customer.
+    """
+    application = await reports.load_application(db, application_id, user_id=current_user.id)
+    if application is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Application not found")
+    if application.prediction is None:
+        raise HTTPException(status_code=400, detail="Loan analysis not yet completed for this application")
+
+    return Response(
+        content=render_loan_report(application),
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f"attachment; filename=Loan_Report_{application.user.customer_id}.pdf"
+        }
+    )
 
 
 # ============================================================================
@@ -5419,215 +5324,97 @@ async def get_loan_report(application_id: str, db: AsyncSession = Depends(databa
 
 import qrcode
 from io import BytesIO
-import secrets
-import hashlib
 
-# Store temporary tokens (in production, use Redis or database)
-report_tokens = {}
 
 @app.get("/loan-application/{application_id}/report-qr")
 async def get_report_qr_code(
-    application_id: str, 
+    application_id: UUID,
     request: Request,
+    current_user: models.User = Depends(auth.get_current_user),
     db: AsyncSession = Depends(database.get_db)
 ):
-    """Generate QR code for mobile report download"""
-    try:
-        # Verify application exists
-        query = select(models.LoanApplication).where(models.LoanApplication.id == application_id)
-        result = await db.execute(query)
-        application = result.scalars().first()
-        
-        if not application:
-            raise HTTPException(status_code=404, detail="Application not found")
-        
-        # Generate secure token for this report (valid for 24 hours)
-        token = secrets.token_urlsafe(32)
-        expiry = datetime.now() + timedelta(hours=24)
-        
-        # Store token with application_id
-        report_tokens[token] = {
-            "application_id": application_id,
-            "expiry": expiry
+    """QR code (PNG) of a link that downloads the report of one of the customer's own applications.
+
+    The link needs no login. Its token is stored hashed in report_qr_tokens and
+    expires REPORT_QR_TTL_MINUTES after issue (the ``X-Token-Expiry`` header).
+    401 without a customer token; 404 for an application of another customer.
+    """
+    application = await db.scalar(
+        select(models.LoanApplication).where(
+            models.LoanApplication.id == application_id,
+            models.LoanApplication.user_id == current_user.id,
+        )
+    )
+    if application is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Application not found")
+
+    token, expires_at = await reports.issue_qr_token(db, application, user_id=current_user.id)
+    await db.commit()
+
+    # The request's base URL works for localhost, LAN addresses and deployed domains alike.
+    # ?ref= shows the tracking reference to people reading the link; the endpoint ignores it.
+    base_url = str(request.base_url).rstrip('/')
+    shareable_url = f"{base_url}/shared-report/{token}?ref={lifecycle.tracking_ref(application.id)}"
+
+    # Generate QR code - Use version=None for auto-fitting
+    qr = qrcode.QRCode(
+        version=None,
+        error_correction=qrcode.constants.ERROR_CORRECT_L,
+        box_size=10,
+        border=4,
+    )
+    qr.add_data(shareable_url)
+    qr.make(fit=True)
+    buf = BytesIO()
+    qr.make_image(fill_color="black", back_color="white").save(buf, format='PNG')
+
+    return Response(
+        content=buf.getvalue(),
+        media_type="image/png",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Token-Expiry": expires_at.isoformat()
         }
-        
-        # Create shareable URL - Use the current request's base URL for maximum reliability
-        # This handles localhost, IP addresses, and production domains (like Render) automatically
-        base_url = str(request.base_url).rstrip('/')
-        
-        # Embed Tracking ID in the URL for reference/scanning
-        tracking_ref = f"?ref={str(application.id)[:8].upper()}"
-        shareable_url = f"{base_url}/shared-report/{token}{tracking_ref}"
-        
-        # Generate QR code - Use version=None for auto-fitting
-        qr = qrcode.QRCode(
-            version=None,
-            error_correction=qrcode.constants.ERROR_CORRECT_L,
-            box_size=10,
-            border=4,
-        )
-        qr.add_data(shareable_url)
-        qr.make(fit=True)
-        
-        # Create QR code image
-        img = qr.make_image(fill_color="black", back_color="white")
-        
-        # Convert to bytes
-        buf = BytesIO()
-        img.save(buf, format='PNG')
-        buf.seek(0)
-        
-        return Response(
-            content=buf.getvalue(),
-            media_type="image/png",
-            headers={
-                "Cache-Control": "no-cache",
-                "X-Token-Expiry": expiry.isoformat()
-            }
-        )
-    
-    except Exception as e:
-        print(f"QR Generation Error: {e}")
-        import traceback
-        traceback.print_exc()
-        raise HTTPException(status_code=500, detail=str(e))
+    )
 
 
 @app.get("/shared-report/{token}")
 async def get_shared_report(token: str, db: AsyncSession = Depends(database.get_db)):
-    """Download report using shareable token (no authentication required)"""
-    try:
-        # Validate token
-        if token not in report_tokens:
-            raise HTTPException(status_code=404, detail="Invalid or expired link")
-        
-        token_data = report_tokens[token]
-        
-        # Check expiry
-        if datetime.now() > token_data["expiry"]:
-            del report_tokens[token]
-            raise HTTPException(status_code=410, detail="Link expired")
-        
-        application_id = token_data["application_id"]
-        
-        # Fetch Application with User details (same logic as regular report)
-        from sqlalchemy.orm import selectinload
-        query = select(models.LoanApplication).options(
-            selectinload(models.LoanApplication.user),
-            selectinload(models.LoanApplication.prediction)
-        ).where(models.LoanApplication.id == application_id)
-        
-        result = await db.execute(query)
-        application = result.scalars().first()
-        
-        if not application or not application.prediction:
-            raise HTTPException(status_code=404, detail="Report not available")
+    """Download a report through a QR share link (no login).
 
-        # Generate report (same logic as regular endpoint)
-        pred = application.prediction
-        
-        total_interest = (pred.total_repayment or 0) - (application.loan_amount or 0)
-        monthly_income = application.monthly_income or 50000
-        monthly_debt = application.monthly_debt_payments or 0
-        emi_to_income = (pred.emi / monthly_income * 100) if monthly_income > 0 and pred.emi else 0
-        debt_to_income = ((monthly_debt + (pred.emi or 0)) / monthly_income * 100) if monthly_income > 0 else 0
-        
-        # Calculate credit score using CIBIL-standard weighted factors
-        # This matches the CreditScoreEstimator in loan_advisor.py
-        from loan_advisor import CreditScoreEstimator
-        
-        # Build profile for credit score calculation
-        credit_profile = {
-            'monthly_income': monthly_income,
-            'debt_to_income_ratio': monthly_debt / monthly_income if monthly_income > 0 else 0.5,
-            'employment_status': application.employment_status or 'Employed',
-            'job_tenure': application.job_tenure or 2,
-            'experience': application.experience or 5,
-            'age': application.age or 30,
-            'home_ownership_status': application.home_ownership_status or 'Rent',
-            'education_level': application.education_level or 'Bachelor',
-        }
-        
-        credit_min, credit_max, credit_rating = CreditScoreEstimator.estimate(credit_profile)
-        credit_score = (credit_min + credit_max) // 2  # Use midpoint for display
-        
-        analysis_result = {
-            "decision": lifecycle.decision_for(application.lifecycle_status, pred.decision),
-            "decision_reason": pred.decision_reason,
-            "approval_probability": pred.approval_probability,
-            "loan_details": {
-                "amount": application.loan_amount,
-                "duration_years": application.loan_duration // 12 if application.loan_duration else 0
-            },
-            "loan_purpose": application.loan_purpose,
-            "interest_rate": {"annual": pred.interest_rate},
-            "emi": {
-                "monthly": pred.emi,
-                "total_repayment": pred.total_repayment,
-                "total_interest": total_interest,
-            },
-            "income_analysis": {
-                "monthly_income": monthly_income,
-                "emi_to_income_ratio": emi_to_income,
-                "debt_to_income_ratio": debt_to_income,
-            },
-            "credit_score": {
-                "score": credit_score,
-                "rating": credit_rating,
-            },
-            "explanations": pred.shap_summary if pred.shap_summary else []
-        }
-        
-        class AppContext:
-            def __init__(self, app_obj):
-                u = app_obj.user
-                self.full_name = f"{u.first_name} {u.last_name}" if u.first_name else "Valued Customer"
-                self.email = u.email
-                self.mobile_number = u.mobile_number
-                self.id = str(app_obj.id)
-                self.loan_amount = app_obj.loan_amount
-                self.monthly_income = app_obj.monthly_income
-                self.loan_purpose = app_obj.loan_purpose
-                self.employment_status = app_obj.employment_status
-                self.loan_duration = app_obj.loan_duration
-                self.date_of_birth = u.date_of_birth
-                self.gender = u.gender or app_obj.gender
-                self.age = app_obj.age
-                self.address = f"{u.address_line1 or ''}, {u.city or ''}, {u.state or ''} - {u.pincode or ''}" if u.address_line1 else None
-                self.pan_number = u.pan_number
-                self.customer_id = u.customer_id
-                self.kyc_verified = u.kyc_verified
+    404 for an unknown token, 410 once the token has expired or was revoked.
+    """
+    share = await reports.find_qr_token(db, token)
+    if share is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Invalid or expired link")
+    if share.revoked_at is not None:
+        raise HTTPException(status_code=status.HTTP_410_GONE, detail="Link revoked")
+    if share.expires_at <= datetime.now(timezone.utc):
+        raise HTTPException(status_code=status.HTTP_410_GONE, detail="Link expired")
 
-        app_context = AppContext(application)
-        
-        # Generate PDF
-        pdf_bytes = report_generator.generate_loan_report_pdf(app_context, analysis_result)
-        
-        # Generate filename with timestamp for uniqueness
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        filename = f"Loan_Report_{application.user.customer_id}_{timestamp}.pdf"
-        
-        # Return as downloadable file with mobile-friendly headers
-        return Response(
-            content=bytes(pdf_bytes),
-            media_type="application/pdf",
-            headers={
-                "Content-Disposition": f'attachment; filename="{filename}"',
-                "Content-Type": "application/pdf",
-                "Cache-Control": "no-cache, no-store, must-revalidate",
-                "Pragma": "no-cache",
-                "Expires": "0",
-                "X-Content-Type-Options": "nosniff"
-            }
-        )
-    
-    except HTTPException:
-        raise
-    except Exception as e:
-        print(f"Shared Report Error: {e}")
-        import traceback
-        traceback.print_exc()
-        raise HTTPException(status_code=500, detail=str(e))
+    application = await reports.load_application(db, share.application_id)
+    if application is None or application.prediction is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Report not available")
+
+    pdf_bytes = render_loan_report(application)
+
+    # Generate filename with timestamp for uniqueness
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    filename = f"Loan_Report_{application.user.customer_id}_{timestamp}.pdf"
+
+    # Return as downloadable file with mobile-friendly headers
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Content-Type": "application/pdf",
+            "Cache-Control": "no-cache, no-store, must-revalidate",
+            "Pragma": "no-cache",
+            "Expires": "0",
+            "X-Content-Type-Options": "nosniff"
+        }
+    )
 
 
 # ============================================================================
@@ -6422,121 +6209,30 @@ async def view_document_admin(
 
 @app.get("/admin/applications/{application_id}/download-report")
 async def admin_download_report(
-    application_id: str,
+    application_id: UUID,
     admin = Depends(auth.require_admin()),
     db: AsyncSession = Depends(database.get_db)
 ):
-    """Download loan report PDF for admin review"""
-    from sqlalchemy.orm import selectinload
-    # Fetch application with user and prediction
-    query = select(models.LoanApplication).options(
-        selectinload(models.LoanApplication.user),
-        selectinload(models.LoanApplication.prediction)
-    ).where(models.LoanApplication.id == application_id)
-    
-    result = await db.execute(query)
-    application = result.scalars().first()
-    
-    if not application:
-        raise HTTPException(status_code=404, detail="Application not found")
-        
-    if not application.prediction:
-         raise HTTPException(status_code=400, detail="Loan prediction not yet generated")
+    """Download the loan analysis report PDF of an application (admin), named Loan_Report_<tracking id>_<time>.pdf."""
+    application = await reports.load_application(db, application_id)
+    if application is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Application not found")
+    if application.prediction is None:
+        raise HTTPException(status_code=400, detail="Loan prediction not yet generated")
 
-    try:
-        # Generate report data (reused from shared report logic)
-        pred = application.prediction
-        total_interest = (pred.total_repayment or 0) - (application.loan_amount or 0)
-        monthly_income = application.monthly_income or 50000
-        monthly_debt = application.monthly_debt_payments or 0
-        emi_to_income = (pred.emi / monthly_income * 100) if monthly_income > 0 and pred.emi else 0
-        debt_to_income = ((monthly_debt + (pred.emi or 0)) / monthly_income * 100) if monthly_income > 0 else 0
-        
-        # Calculate credit score
-        from loan_advisor import CreditScoreEstimator
-        credit_profile = {
-            'monthly_income': monthly_income,
-            'debt_to_income_ratio': monthly_debt / monthly_income if monthly_income > 0 else 0.5,
-            'employment_status': application.employment_status or 'Employed',
-            'job_tenure': application.job_tenure or 2,
-            'experience': application.experience or 5,
-            'age': application.age or 30,
-            'home_ownership_status': application.home_ownership_status or 'Rent',
-            'education_level': application.education_level or 'Bachelor',
-        }
-        credit_min, credit_max, credit_rating = CreditScoreEstimator.estimate(credit_profile)
-        credit_score = (credit_min + credit_max) // 2
-        
-        analysis_result = {
-            "decision": lifecycle.decision_for(application.lifecycle_status, pred.decision),
-            "decision_reason": pred.decision_reason,
-            "approval_probability": pred.approval_probability,
-            "loan_details": {
-                "amount": application.loan_amount,
-                "duration_years": application.loan_duration // 12 if application.loan_duration else 0
-            },
-            "loan_purpose": application.loan_purpose,
-            "interest_rate": {"annual": pred.interest_rate},
-            "emi": {
-                "monthly": pred.emi,
-                "total_repayment": pred.total_repayment,
-                "total_interest": total_interest,
-            },
-            "income_analysis": {
-                "monthly_income": monthly_income,
-                "emi_to_income_ratio": emi_to_income,
-                "debt_to_income_ratio": debt_to_income,
-            },
-            "credit_score": {
-                "score": credit_score,
-                "rating": credit_rating,
-            },
-            "explanations": pred.shap_summary if pred.shap_summary else []
-        }
-        
-        # Create AppContext helper class
-        class AppContext:
-            def __init__(self, app_obj):
-                u = app_obj.user
-                self.full_name = f"{u.first_name} {u.last_name}" if u.first_name else "Valued Customer"
-                self.email = u.email
-                self.mobile_number = u.mobile_number
-                self.id = str(app_obj.id)
-                self.tracking_id = getattr(app_obj, "tracking_id", None)
-                self.loan_amount = app_obj.loan_amount
-                self.monthly_income = app_obj.monthly_income
-                self.loan_purpose = app_obj.loan_purpose
-                self.employment_status = app_obj.employment_status
-                self.loan_duration = app_obj.loan_duration
-                self.date_of_birth = u.date_of_birth
-                self.gender = u.gender or app_obj.gender
-                self.age = app_obj.age
-                self.address = f"{u.address_line1 or ''}, {u.city or ''}, {u.state or ''} - {u.pincode or ''}" if u.address_line1 else None
-                self.pan_number = u.pan_number
-                self.customer_id = u.customer_id
-                self.kyc_verified = u.kyc_verified
+    pdf_bytes = render_loan_report(application)
 
-        app_context = AppContext(application)
-        
-        # Generate PDF
-        pdf_bytes = report_generator.generate_loan_report_pdf(app_context, analysis_result)
-        
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        filename = f"Loan_Agreement_{application.tracking_id or str(application.id)[:8]}_{timestamp}.pdf"
-        
-        return Response(
-            content=bytes(pdf_bytes),
-            media_type="application/pdf",
-            headers={
-                "Content-Disposition": f'attachment; filename="{filename}"',
-                "Content-Type": "application/pdf"
-            }
-        )
-    except Exception as e:
-        print(f"Admin Report Download Error: {e}")
-        import traceback
-        traceback.print_exc()
-        raise HTTPException(status_code=500, detail=str(e))
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    filename = f"Loan_Report_{lifecycle.tracking_ref(application.id)}_{timestamp}.pdf"
+
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Content-Type": "application/pdf"
+        }
+    )
 
 
 # ============================================================================
