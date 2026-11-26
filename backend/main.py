@@ -5,7 +5,7 @@ import calendar
 import asyncio
 from collections import defaultdict
 sys.path.append(os.path.dirname(os.path.abspath(__file__))) # Fix import paths
-from fastapi import FastAPI, Depends, HTTPException, status, Request, Response, UploadFile, File, Form, Body
+from fastapi import FastAPI, Depends, HTTPException, status, Request, Response, UploadFile, File, Form, Body, Header
 from fastapi.middleware.cors import CORSMiddleware
 import uuid
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -31,6 +31,13 @@ from database import get_db
 import auth
 import report_generator
 import officer_review_schema
+from app.core.idempotency import (
+    IDEMPOTENCY_KEY_HEADER,
+    IDEMPOTENCY_KEY_MAX_LENGTH,
+    IDEMPOTENT_REPLAYED_HEADER,
+    request_fingerprint,
+)
+from app.core.schema_patches import apply_schema_patches
 from starlette.concurrency import run_in_threadpool
 
 logger = logging.getLogger(__name__)
@@ -186,6 +193,7 @@ async def startup():
     async with database.engine.begin() as conn:
         await conn.run_sync(models.Base.metadata.create_all)
         await officer_review_schema.migrate_officer_review_foreign_key(conn)
+        await apply_schema_patches(conn)
 
     # Optional, environment-driven, idempotent admin seeding. No credentials
     # are created unless all DEFAULT_ADMIN_* variables are explicitly set.
@@ -2032,10 +2040,84 @@ async def comprehensive_loan_analysis(request: LoanAdvisorRequest):
 # ML-ALIGNED LOAN APPLICATION ENDPOINTS (WITH DB PERSISTENCE)
 # =====================================================
 
+async def _replay_loan_application(
+    db: AsyncSession,
+    user_id,
+    idempotency_key: str,
+    fingerprint: str,
+) -> Optional[schemas.LoanApplicationResponse]:
+    """Return the response for the application this customer created with ``idempotency_key``.
+
+    Returns None when no application has the key, and answers 409 when the key
+    was used with a different request body. The response is rebuilt from the
+    stored application and prediction, with the fields of the original response.
+    """
+    result = await db.execute(
+        select(models.LoanApplication, models.LoanPrediction)
+        .outerjoin(
+            models.LoanPrediction,
+            models.LoanPrediction.application_id == models.LoanApplication.id,
+        )
+        .where(
+            models.LoanApplication.user_id == user_id,
+            models.LoanApplication.idempotency_key == idempotency_key,
+        )
+    )
+    row = result.first()
+    if row is None:
+        return None
+    stored_application, stored_prediction = row
+
+    if stored_application.idempotency_fingerprint != fingerprint:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                "This Idempotency-Key was already used for a loan application with different "
+                "details. Please submit the application again."
+            ),
+        )
+    if stored_prediction is None:
+        # The application and its prediction commit together, so this means a
+        # prediction row was removed outside the application.
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="The loan application for this Idempotency-Key has no prediction.",
+        )
+
+    from loan_advisor import LoanAdvisor
+
+    decision = stored_prediction.decision
+    return schemas.LoanApplicationResponse(
+        id=stored_application.id,
+        created_at=stored_application.created_at,
+        decision=decision,
+        decision_reason=stored_prediction.decision_reason or "",
+        approval_probability=stored_prediction.approval_probability,
+        interest_rate=stored_prediction.interest_rate,
+        emi=stored_prediction.emi,
+        total_repayment=stored_prediction.total_repayment,
+        total_interest=stored_prediction.total_interest,
+        credit_score_band=stored_prediction.credit_score_band or "",
+        credit_rating=stored_prediction.credit_rating or "",
+        shap_summary=stored_prediction.shap_summary or [],
+        # The advisor derives both from the decision (loan_advisor.LoanAdvisor.analyze).
+        next_steps=LoanAdvisor._get_next_steps(decision),
+        kyc_required=decision == "APPROVED",
+    )
+
+
 @app.post("/loan-application", response_model=schemas.LoanApplicationResponse)
 async def submit_loan_application(
     application: schemas.LoanApplicationCreate,
     request: Request,
+    response: Response,
+    idempotency_key: Optional[str] = Header(
+        default=None,
+        alias=IDEMPOTENCY_KEY_HEADER,
+        min_length=1,
+        max_length=IDEMPOTENCY_KEY_MAX_LENGTH,
+        description="One key per submission attempt; a retry of the attempt sends the same key.",
+    ),
     db: AsyncSession = Depends(database.get_db),
     current_user: Optional[models.User] = Depends(auth.get_optional_user)
 ):
@@ -2047,6 +2129,11 @@ async def submit_loan_application(
     3. Store ML outputs in loan_predictions table
     4. Return comprehensive response
     
+    The application, prediction and LOAN_APPLIED audit entry commit in one
+    transaction. With an Idempotency-Key header, a repeat of the same request
+    returns the original application with HTTP 200 (header Idempotent-Replayed:
+    true) and creates nothing; the same key with a different body answers 409.
+    
     Role: Authentication required for personalized reports
     """
     # Require authentication for loan applications
@@ -2056,6 +2143,16 @@ async def submit_loan_application(
             detail="Please log in to submit a loan application. Your session may have expired.",
             headers={"WWW-Authenticate": "Bearer"}
         )
+    
+    # current_user lives in this session, and a rollback expires it; keep the id.
+    user_id = current_user.id
+    fingerprint = None
+    if idempotency_key is not None:
+        fingerprint = request_fingerprint(application)
+        replay = await _replay_loan_application(db, user_id, idempotency_key, fingerprint)
+        if replay is not None:
+            response.headers[IDEMPOTENT_REPLAYED_HEADER] = "true"
+            return replay
     
     try:
         from loan_advisor import get_advisor
@@ -2102,9 +2199,13 @@ async def submit_loan_application(
             home_ownership_status=application.home_ownership_status,
             property_area=application.property_area,
             coapplicant_income=application.coapplicant_income,
+            idempotency_key=idempotency_key,
+            idempotency_fingerprint=fingerprint,
         )
         db.add(db_application)
-        await db.flush()  # Get the ID without committing
+        # Get the ID without committing. A concurrent request with the same
+        # Idempotency-Key waits here on the unique index, then fails.
+        await db.flush()
         
         # 2. Run ML inference without blocking the event loop
         advisor = get_advisor()
@@ -2128,12 +2229,25 @@ async def submit_loan_application(
         )
         db.add(db_prediction)
         
-        # 4. Commit both records
+        # 4. Audit event in the same transaction
+        await log_audit(
+            db=db,
+            user_id=current_user.id,
+            action="LOAN_APPLIED",
+            entity_type="LOAN_APPLICATION",
+            entity_id=str(db_application.id),
+            description=f"Applied for {application.loan_purpose} loan of ₹{application.loan_amount:,}",
+            metadata={"amount": application.loan_amount, "purpose": application.loan_purpose},
+            request=request,
+            session_id=None 
+        )
+        
+        # 5. Commit the application, prediction and audit entry together
         await db.commit()
         await db.refresh(db_application)
         await db.refresh(db_prediction)
         
-        # 5. Return response
+        # 6. Return response
         response_model = schemas.LoanApplicationResponse(
             id=db_application.id,
             created_at=db_application.created_at,
@@ -2150,23 +2264,22 @@ async def submit_loan_application(
             next_steps=result['next_steps'],
             kyc_required=result['kyc_required']
         )
-        
-        # 6. Log Audit Event (Background task to avoid latency)
-        await log_audit(
-            db=db,
-            user_id=current_user.id,
-            action="LOAN_APPLIED",
-            entity_type="LOAN_APPLICATION",
-            entity_id=str(db_application.id),
-            description=f"Applied for {application.loan_purpose} loan of ₹{application.loan_amount:,}",
-            metadata={"amount": application.loan_amount, "purpose": application.loan_purpose},
-            request=request,
-            session_id=None 
-        )
-        await db.commit()  # Commit the audit log entry
 
         return response_model
         
+    except IntegrityError as e:
+        await db.rollback()
+        # A concurrent request with the same Idempotency-Key committed first:
+        # return the application it created.
+        if idempotency_key is not None:
+            replay = await _replay_loan_application(db, user_id, idempotency_key, fingerprint)
+            if replay is not None:
+                response.headers[IDEMPOTENT_REPLAYED_HEADER] = "true"
+                return replay
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Application submission failed: {str(e)}"
+        )
     except Exception as e:
         await db.rollback()
         raise HTTPException(
