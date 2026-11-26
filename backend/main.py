@@ -5,7 +5,7 @@ import calendar
 import asyncio
 from collections import defaultdict
 sys.path.append(os.path.dirname(os.path.abspath(__file__))) # Fix import paths
-from fastapi import FastAPI, Depends, HTTPException, status, Request, Response, UploadFile, File, Form, Body, Header
+from fastapi import FastAPI, Depends, HTTPException, status, Request, Response, UploadFile, File, Form, Body, Header, Query
 from fastapi.middleware.cors import CORSMiddleware
 import uuid
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -40,6 +40,7 @@ from app.core.schema_patches import apply_schema_patches
 from app.core.audit import append_audit_event
 from app import lifecycle
 from app import reports
+from app import disbursement as payout
 from starlette.concurrency import run_in_threadpool
 
 logger = logging.getLogger(__name__)
@@ -652,6 +653,7 @@ async def get_my_disbursements(
         "application_id": str(d.application_id),
         "amount": d.amount,
         "transaction_ref": d.transaction_ref,
+        "utr": d.utr,
         "status": d.status,
         "processed_at": d.processed_at.isoformat() if d.processed_at else None,
         "loan_purpose": app.loan_purpose,
@@ -1401,106 +1403,198 @@ async def get_application_by_tracking_id(
     }
 
 
-@app.post("/admin/disbursements/{application_id}")
-async def process_disbursement(
+@app.get("/admin/applications/{application_id}/disbursement-check")
+async def get_disbursement_check(
     application_id: UUID,
-    transaction_ref: str,
-    remarks: Optional[str] = None,
-    current_admin = Depends(auth.get_current_admin),
+    current_admin: models.AdminUser = Depends(auth.get_current_admin),
     db: AsyncSession = Depends(database.get_db)
 ):
     """
-    Process loan disbursement - Creates disbursement record and updates loan status.
-    Called by admin after transferring funds to customer's bank account.
+    The disbursement preconditions of an application, exactly as
+    POST /admin/disbursements/{application_id} applies them (app/disbursement.py):
+    each check with ``passed`` and a readable ``message``, the payout account
+    (masked number) or null, the principal, the processing fee, the net amount
+    and ``can_disburse``. Writes nothing.
     """
-    # Fetch the application
-    app_query = select(models.LoanApplication).where(models.LoanApplication.id == application_id)
-    result = await db.execute(app_query)
-    application = result.scalars().first()
-    
-    if not application:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Application not found"
-        )
-    
-    # Fetch prediction to check if approved
-    pred_query = select(models.LoanPrediction).where(models.LoanPrediction.application_id == application_id)
-    result = await db.execute(pred_query)
-    prediction = result.scalars().first()
-    
-    if not prediction or prediction.decision not in ["APPROVED", "PENDING_REVIEW"]:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Application must be APPROVED before disbursement"
-        )
-    
-    # Check if already disbursed
-    existing_query = select(models.Disbursement).where(models.Disbursement.application_id == application_id)
-    result = await db.execute(existing_query)
-    existing = result.scalars().first()
-    
-    if existing and existing.status == "COMPLETED":
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Loan has already been disbursed"
-        )
-    
-    # Fetch customer bank details
-    bank_query = select(models.BankDetails).where(models.BankDetails.user_id == application.user_id)
-    result = await db.execute(bank_query)
-    bank_details = result.scalars().first()
-    
-    # Create disbursement record
-    disbursement = models.Disbursement(
-        application_id=application_id,
-        user_id=application.user_id,
-        amount=application.loan_amount,
-        transaction_ref=transaction_ref,
-        status="COMPLETED",
-        bank_name=bank_details.bank_name if bank_details else None,
-        account_number_masked=bank_details.account_number_masked if bank_details else None,
-        ifsc_code=bank_details.ifsc_code if bank_details else None,
-        processed_by=current_admin.id,
-        remarks=remarks,
-        processed_at=datetime.now(timezone.utc)
+    application = await db.get(models.LoanApplication, application_id)
+    if application is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Application not found")
+    evaluation = await payout.evaluate(db, application)
+    return payout.check_response(evaluation)
+
+
+@app.post("/admin/disbursements/{application_id}")
+async def process_disbursement(
+    application_id: UUID,
+    response: Response,
+    transaction_ref: Optional[str] = Query(
+        default=None,
+        max_length=100,
+        description="The admin's own reference for the transfer, stored as the external reference.",
+    ),
+    remarks: Optional[str] = Query(default=None, max_length=1000),
+    idempotency_key: Optional[str] = Header(
+        default=None,
+        alias=IDEMPOTENCY_KEY_HEADER,
+        min_length=1,
+        max_length=IDEMPOTENCY_KEY_MAX_LENGTH,
+        description="One key per payout attempt; a retry of the attempt sends the same key.",
+    ),
+    current_admin: models.AdminUser = Depends(auth.get_current_admin),
+    db: AsyncSession = Depends(database.get_db)
+):
+    """
+    Disburse an approved loan to the borrower's verified bank account (bugfix 2.35 to 2.40, 2.43).
+
+    Unless every check of app/disbursement.py passes (the checks of
+    GET /admin/applications/{id}/disbursement-check), answers 409
+    DISBURSEMENT_PRECONDITIONS_UNMET with a readable ``detail`` and
+    ``unmet_preconditions``, and changes nothing. Otherwise, in one transaction:
+    a server-generated UTR; the COMPLETED disbursement (net amount = principal
+    minus the agreement's processing fee, paid to the verified account,
+    processed_by = the admin, transaction_ref = the admin's external
+    reference); the move to DISBURSED; the EMI schedule dated from the
+    disbursement date; the customer notification; the LOAN_DISBURSED audit
+    event. Any failure rolls all of it back. A repeat with the same
+    Idempotency-Key returns the stored disbursement with HTTP 200 (header
+    Idempotent-Replayed: true); the same key with another request answers 409.
+    """
+    # current_admin lives in this session, and a rollback expires it; keep the id.
+    admin_id = current_admin.id
+    transaction_ref = (transaction_ref or "").strip() or None
+    remarks = (remarks or "").strip() or None
+    fingerprint = (
+        payout.request_fingerprint(application_id, transaction_ref, remarks) if idempotency_key else None
     )
-    db.add(disbursement)
-    await db.flush()  # assigns disbursement.id for the lifecycle event
-    
-    # AGREEMENT_SIGNED -> DISBURSED (409 from any other status); the prediction is not changed
+
+    async def replay():
+        """The stored response for this Idempotency-Key, or None when no disbursement has it."""
+        stored = await payout.find_by_idempotency_key(db, idempotency_key)
+        if stored is None:
+            return None
+        if stored.application_id != application_id or stored.idempotency_fingerprint != fingerprint:
+            raise APIException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    "This Idempotency-Key was already used for a different disbursement request. "
+                    "Start a new disbursement attempt."
+                ),
+                error_code="IDEMPOTENCY_KEY_REUSED",
+            )
+        response.headers[IDEMPOTENT_REPLAYED_HEADER] = "true"
+        return await payout.payout_response(db, stored)
+
+    if idempotency_key is not None:
+        replayed = await replay()
+        if replayed is not None:
+            return replayed
+
+    application = await db.get(models.LoanApplication, application_id)
+    if application is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Application not found")
+
+    # Lock the application row until the transaction ends, so payouts of one application run one at a time.
+    await lifecycle.lock_status(db, application)
+    if idempotency_key is not None:
+        # A request with the same key may have committed while this one waited for the lock.
+        replayed = await replay()
+        if replayed is not None:
+            return replayed
+
+    evaluation = await payout.evaluate(db, application)
+    if not evaluation.can_disburse:
+        raise payout.DisbursementBlocked(evaluation)
+
+    terms = evaluation.terms
+    account = evaluation.bank_account  # the verified bank account: the only payout target
+    processed_at = datetime.now(timezone.utc)
+    disbursed_on = payout.business_date(processed_at)
+    schedule = payout.build_emi_schedule(terms, disbursed_on)
+    utr = await payout.next_utr(db, disbursed_on)
+
+    record = payout.new_disbursement(
+        application, account, terms,
+        admin_id=admin_id, utr=utr, processed_at=processed_at,
+        transaction_ref=transaction_ref, remarks=remarks,
+        idempotency_key=idempotency_key, fingerprint=fingerprint,
+    )
+    db.add(record)
+    try:
+        # uq_disbursements_one_active and uq_disbursements_idempotency_key reject a
+        # second payout of the application or a reused key here.
+        await db.flush()
+    except IntegrityError:
+        await db.rollback()
+        if idempotency_key is not None:
+            replayed = await replay()
+            if replayed is not None:
+                return replayed
+        raise APIException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This loan already has a disbursement.",
+            error_code="ALREADY_DISBURSED",
+        )
+
+    summary = payout.schedule_summary(schedule)
+    # AGREEMENT_SIGNED -> DISBURSED; the prediction is not changed
     await lifecycle.transition(
         db,
         application,
         lifecycle.DISBURSED,
         actor_type="admin",
-        actor_id=current_admin.id,
+        actor_id=admin_id,
         event_type="DISBURSED",
-        reason=f"Loan disbursed, transaction reference {transaction_ref}",
-        details={"disbursement_id": disbursement.id, "amount": application.loan_amount},
+        reason=f"Loan disbursed, UTR {utr}",
+        details={
+            "disbursement_id": record.id,
+            "utr": utr,
+            "net_amount": float(terms.net_amount),
+            "first_due_date": summary["first_due_date"],
+        },
         action="disburse the loan",
     )
-    
-    # Create notification for customer
-    try:
-        notification = models.Notification(
-            user_id=application.user_id,
-            type="LOAN_DISBURSED",
-            trigger="DISBURSEMENT_COMPLETED",
-            message=f"Your loan of Rs.{application.loan_amount:,.0f} has been disbursed! Transaction Ref: {transaction_ref}"
-        )
-        db.add(notification)
-    except Exception as e:
-        print(f"Failed to create notification: {e}")
-    
+    db.add_all(payout.schedule_rows(application.id, schedule))
+    db.add(models.Notification(
+        user_id=application.user_id,
+        application_id=application.id,
+        type="LOAN_DISBURSED",
+        trigger="DISBURSEMENT_COMPLETED",
+        message=(
+            f"Your loan has been disbursed: {payout.rupees(terms.net_amount)} was sent to your "
+            f"{account.bank_name} account {account.account_number_masked} (UTR {utr}). Your first EMI "
+            f"of {payout.rupees(schedule[0].emi)} is due on {schedule[0].due_date:%d %b %Y}."
+        ),
+    ))
+    await log_audit(
+        db, admin_id,
+        models.AuditAction.LOAN_DISBURSED,
+        entity_type="disbursement",
+        entity_id=record.id,
+        description=(
+            f"Loan {lifecycle.tracking_ref(application.id)} disbursed: {payout.rupees(terms.net_amount)} "
+            f"to {record.bank_name} account {record.account_number_masked}, UTR {utr}"
+        ),
+        metadata={
+            "application_id": str(application.id),
+            "utr": utr,
+            "payout_mode": payout.PAYOUT_MODE,
+            "transaction_ref": transaction_ref,
+            "remarks": remarks,
+            "principal_amount": float(terms.principal),
+            "processing_fee": float(terms.processing_fee),
+            "net_amount": float(terms.net_amount),
+            "interest_rate": float(terms.annual_rate),
+            "tenure_months": terms.tenure_months,
+            "bank_account_id": str(account.id),
+            "bank_name": record.bank_name,
+            "account_number_masked": record.account_number_masked,
+            "ifsc_code": record.ifsc_code,
+            "emi_schedule": summary,
+        },
+        actor_type="admin",
+    )
     await db.commit()
-    
-    return {
-        "message": "Disbursement processed successfully",
-        "disbursement_id": str(disbursement.id),
-        "amount": application.loan_amount,
-        "transaction_ref": transaction_ref
-    }
+    return await payout.payout_response(db, record)
 
 
 @app.get("/admin/disbursements")
@@ -1526,6 +1620,7 @@ async def get_all_disbursements(
         "application_id": str(d.application_id),
         "amount": d.amount,
         "transaction_ref": d.transaction_ref,
+        "utr": d.utr,
         "status": d.status,
         "customer_name": f"{u.first_name} {u.last_name}",
         "customer_id": u.customer_id,
@@ -1846,34 +1941,38 @@ async def make_emi_payment(
             detail="Loan must be disbursed before making repayments"
         )
     
-    # Check if this EMI already paid
-    existing_query = select(models.Repayment).where(
-        models.Repayment.application_id == application_id,
-        models.Repayment.emi_number == emi_number,
-        models.Repayment.payment_status == "PAID"
+    # The disbursement stored the EMI schedule: lock the application (first, as
+    # /repayments/pay does), then this instalment, and mark the instalment paid.
+    await lifecycle.lock_status(db, application)
+    instalment_query = (
+        select(models.Repayment)
+        .where(
+            models.Repayment.application_id == application.id,
+            models.Repayment.emi_number == emi_number,
+        )
+        .order_by(models.Repayment.created_at)
+        .with_for_update()
     )
-    result = await db.execute(existing_query)
-    existing = result.scalars().first()
+    result = await db.execute(instalment_query)
+    instalments = result.scalars().all()
     
-    if existing:
+    if any(r.payment_status == "PAID" for r in instalments):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"EMI #{emi_number} has already been paid"
         )
+    if not instalments:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"EMI #{emi_number} is not in this loan's EMI schedule"
+        )
     
-    # Create repayment record
-    repayment = models.Repayment(
-        application_id=application_id,
-        emi_number=emi_number,
-        emi_amount=prediction.emi if prediction else amount,
-        payment_amount=amount,
-        payment_status="PAID",
-        payment_date=datetime.now(timezone.utc),
-        payment_method=payment_method,
-        payment_reference=payment_reference or f"PAY{datetime.now().strftime('%Y%m%d%H%M%S')}",
-        due_date=datetime.now(timezone.utc).date()  # For now, set to today
-    )
-    db.add(repayment)
+    repayment = instalments[0]
+    repayment.payment_amount = amount
+    repayment.payment_status = "PAID"
+    repayment.payment_date = datetime.now(timezone.utc)
+    repayment.payment_method = payment_method
+    repayment.payment_reference = payment_reference or f"PAY{datetime.now().strftime('%Y%m%d%H%M%S')}"
     # First EMI: DISBURSED -> REPAYING; every EMI paid: REPAYING -> CLOSED
     await lifecycle.sync_repayment(
         db, application, actor_type="customer", actor_id=user.id,
@@ -1896,13 +1995,19 @@ async def get_all_repayments(
     db: AsyncSession = Depends(database.get_db)
 ):
     """
-    Admin view of all EMI repayments across all customers.
+    Admin view of all EMI repayments across all customers: the instalments of
+    the EMI schedules that disbursements store, paid ones first (latest payment
+    first), then the unpaid ones by due date.
     """
     query = (
         select(models.Repayment, models.LoanApplication, models.User)
         .join(models.LoanApplication, models.Repayment.application_id == models.LoanApplication.id)
         .join(models.User, models.LoanApplication.user_id == models.User.id)
-        .order_by(models.Repayment.payment_date.desc())
+        .order_by(
+            models.Repayment.payment_date.desc().nulls_last(),
+            models.Repayment.due_date,
+            models.Repayment.emi_number,
+        )
         .limit(100)
     )
     result = await db.execute(query)
@@ -1914,6 +2019,7 @@ async def get_all_repayments(
         "user_id": str(u.id),
         "customer_name": f"{u.first_name} {u.last_name}",
         "customer_id": u.customer_id,
+        "mobile_number": u.mobile_number,
         "emi_number": r.emi_number,
         "emi_amount": r.emi_amount,
         "payment_amount": r.payment_amount,
@@ -1921,7 +2027,11 @@ async def get_all_repayments(
         "payment_method": r.payment_method,
         "payment_reference": r.payment_reference,
         "payment_date": r.payment_date.isoformat() if r.payment_date else None,
-        "due_date": r.due_date.isoformat() if r.due_date else None
+        "due_date": r.due_date.isoformat() if r.due_date else None,
+        # The names the admin portal's EMI tracking page reads (src/lib/api.ts getRepayments).
+        "amount": r.payment_amount if r.payment_status == "PAID" and r.payment_amount is not None else r.emi_amount,
+        "status": r.payment_status,
+        "paid_at": r.payment_date.isoformat() if r.payment_date else None,
     } for r, app, u in rows]
 
 
@@ -3147,50 +3257,19 @@ async def get_eligibility(
 # REPAYMENTS & EMI ENDPOINTS
 # =====================================================
 
-def generate_emi_schedule(
-    loan_amount: float,
-    interest_rate: float,
-    tenure_months: int,
-    start_date: date
-) -> List[dict]:
-    """Generate complete EMI schedule with amortization"""
-    monthly_rate = interest_rate / 100 / 12
-    
-    # EMI formula: EMI = P * r * (1+r)^n / ((1+r)^n - 1)
-    if monthly_rate > 0:
-        emi = loan_amount * monthly_rate * pow(1 + monthly_rate, tenure_months) / (pow(1 + monthly_rate, tenure_months) - 1)
-    else:
-        emi = loan_amount / tenure_months
-    
-    schedule = []
-    outstanding = loan_amount
-    
-    for i in range(1, tenure_months + 1):
-        interest_component = outstanding * monthly_rate
-        principal_component = emi - interest_component
-        outstanding -= principal_component
-        
-        due_date = start_date + timedelta(days=30 * i)
-        
-        schedule.append({
-            "emi_number": i,
-            "due_date": due_date,
-            "emi_amount": round(emi, 2),
-            "principal_component": round(principal_component, 2),
-            "interest_component": round(interest_component, 2),
-            "outstanding_principal": max(0, round(outstanding, 2))
-        })
-    
-    return schedule
-
-
 @app.get("/repayments/{application_id}", response_model=schemas.EMIScheduleResponse)
 async def get_emi_schedule(
     application_id: str,
     current_user: Optional[models.User] = Depends(auth.get_optional_user),
     db: AsyncSession = Depends(database.get_db)
 ):
-    """Get EMI schedule for a loan application - returns empty if not logged in"""
+    """Get EMI schedule for a loan application - returns empty if not logged in.
+
+    The disbursement builds and stores the schedule, dated from the disbursement
+    date (app/disbursement.py); this endpoint only reads it and never writes. It
+    answers for approved loans and, after disbursement, for DISBURSED, REPAYING
+    and CLOSED ones; an approved loan that is not disbursed yet has no instalments.
+    """
     if current_user is None:
         return {"application_id": application_id, "amount": 0, "interest_rate": 0, "tenure_months": 0, "schedule": []}
     from uuid import UUID as PyUUID
@@ -3219,45 +3298,17 @@ async def get_emi_schedule(
     pred_result = await db.execute(pred_query)
     prediction = pred_result.scalars().first()
     
-    if not prediction or lifecycle.decision_for(application.lifecycle_status) != lifecycle.APPROVED:
+    decision = lifecycle.decision_for(application.lifecycle_status)
+    if not prediction or decision not in (lifecycle.APPROVED, lifecycle.DISBURSED):
         raise HTTPException(status_code=400, detail="EMI schedule only available for approved loans")
     
-    # Check if repayments exist, if not generate them
+    # The schedule that the disbursement stored
     rep_query = select(models.Repayment).where(
         models.Repayment.application_id == app_uuid
     ).order_by(models.Repayment.emi_number)
     
     rep_result = await db.execute(rep_query)
     repayments = rep_result.scalars().all()
-    
-    if not repayments:
-        # Generate and save EMI schedule
-        from datetime import timedelta
-        schedule = generate_emi_schedule(
-            application.loan_amount,
-            prediction.interest_rate,
-            application.loan_duration,
-            application.created_at.date()
-        )
-        
-        for emi_data in schedule:
-            repayment = models.Repayment(
-                application_id=app_uuid,
-                emi_number=emi_data["emi_number"],
-                due_date=emi_data["due_date"],
-                emi_amount=emi_data["emi_amount"],
-                principal_component=emi_data["principal_component"],
-                interest_component=emi_data["interest_component"],
-                outstanding_principal=emi_data["outstanding_principal"],
-                payment_status="DUE"
-            )
-            db.add(repayment)
-        
-        await db.commit()
-        
-        # Re-fetch
-        rep_result = await db.execute(rep_query)
-        repayments = rep_result.scalars().all()
     
     # Build response
     paid_count = sum(1 for r in repayments if r.payment_status == "PAID")
@@ -3267,14 +3318,24 @@ async def get_emi_schedule(
     # Find next due EMI
     next_emi = next((r for r in repayments if r.payment_status in ["DUE", "OVERDUE"]), None)
     
+    # The stored instalments' figures once there is a schedule, the prediction's before.
+    if repayments:
+        monthly_emi = repayments[0].emi_amount
+        total_interest = round(sum(r.interest_component for r in repayments), 2)
+        total_repayment = round(sum(r.emi_amount for r in repayments), 2)
+    else:
+        monthly_emi = prediction.emi
+        total_interest = prediction.total_interest
+        total_repayment = prediction.total_repayment
+    
     return schemas.EMIScheduleResponse(
         application_id=app_uuid,
         loan_amount=application.loan_amount,
         interest_rate=prediction.interest_rate,
         tenure_months=application.loan_duration,
-        monthly_emi=prediction.emi,
-        total_interest=prediction.total_interest,
-        total_repayment=prediction.total_repayment,
+        monthly_emi=monthly_emi,
+        total_interest=total_interest,
+        total_repayment=total_repayment,
         schedule=[schemas.RepaymentResponse.model_validate(r) for r in repayments],
         paid_emis=paid_count,
         pending_emis=pending_count,
@@ -4072,10 +4133,14 @@ async def terminate_session(
 # KYC WORKFLOW ENDPOINTS - POST-APPROVAL ONLY
 # =====================================================
 
-async def verify_kyc_eligibility(application_id: str, user_id, db: AsyncSession):
+async def verify_kyc_eligibility(application_id: str, user_id, db: AsyncSession, *, allow_disbursed: bool = False):
     """
     Check if KYC is allowed for this loan application.
     Returns (application, prediction, kyc_tracking) or raises 403.
+
+    KYC writes need an approved stage up to AGREEMENT_SIGNED. The KYC reads pass
+    ``allow_disbursed=True`` so that the customer keeps them after the payout
+    (DISBURSED, REPAYING and CLOSED; bugfix 2.31).
     """
     from uuid import UUID as PyUUID
     
@@ -4105,9 +4170,11 @@ async def verify_kyc_eligibility(application_id: str, user_id, db: AsyncSession)
     if not prediction:
         raise HTTPException(status_code=400, detail="No decision found for this application")
     
-    # Check if APPROVED: an approved stage of the lifecycle status, up to AGREEMENT_SIGNED
+    # Check if APPROVED: an approved stage of the lifecycle status, up to AGREEMENT_SIGNED,
+    # and for the reads also a disbursed one (DISBURSED, REPAYING, CLOSED)
     loan_status = lifecycle.decision_for(application.lifecycle_status, application.lifecycle_status)
-    if loan_status != lifecycle.APPROVED:
+    allowed = (lifecycle.APPROVED, lifecycle.DISBURSED) if allow_disbursed else (lifecycle.APPROVED,)
+    if loan_status not in allowed:
         raise HTTPException(
             status_code=403, 
             detail=f"KYC not available. Loan status: {loan_status}. Only APPROVED loans can proceed to KYC."
@@ -4141,10 +4208,10 @@ async def get_kyc_status(
 ):
     """
     Get KYC eligibility and progress status.
-    Returns 403 if loan is not APPROVED.
+    Returns 403 unless the loan is approved or disbursed.
     """
     application, prediction, kyc_tracking = await verify_kyc_eligibility(
-        application_id, current_user.id, db
+        application_id, current_user.id, db, allow_disbursed=True
     )
     
     # Get document count
@@ -4674,7 +4741,7 @@ async def get_bank_details(
 ):
     """Get bank details (masked) for an application."""
     application, prediction, kyc_tracking = await verify_kyc_eligibility(
-        application_id, current_user.id, db
+        application_id, current_user.id, db, allow_disbursed=True
     )
     
     bank_query = select(models.BankAccountDetails).where(
@@ -4708,10 +4775,10 @@ async def get_loan_agreement(
 ):
     """
     Generate and return loan agreement (Step 3).
-    Creates agreement record if not exists.
+    Creates agreement record if not exists (never after disbursement).
     """
     application, prediction, kyc_tracking = await verify_kyc_eligibility(
-        application_id, current_user.id, db
+        application_id, current_user.id, db, allow_disbursed=True
     )
     
     # Check if agreement already exists
@@ -4720,6 +4787,9 @@ async def get_loan_agreement(
     )
     agree_result = await db.execute(agree_query)
     agreement = agree_result.scalars().first()
+    
+    if not agreement and application.lifecycle_status in lifecycle.DISBURSED_STAGES:
+        raise HTTPException(status_code=404, detail="No loan agreement is on file for this loan.")
     
     if not agreement:
         # Generate agreement from prediction and application data
@@ -4979,9 +5049,9 @@ async def download_loan_agreement(
     Generate and download professional Loan Agreement PDF.
     RBI Compliant with digital signature seal.
     """
-    # 1. Verify eligibility and get data
+    # 1. Verify eligibility and get data (the customer keeps the download after disbursement)
     application, prediction, kyc_tracking = await verify_kyc_eligibility(
-        application_id, current_user.id, db
+        application_id, current_user.id, db, allow_disbursed=True
     )
     
     agree_query = select(models.LoanAgreement).where(
@@ -5935,112 +6005,6 @@ async def get_all_customers(
         "kyc_verified": u.kyc_verified,
         "created_at": u.created_at.isoformat() if u.created_at else None
     } for u in users]
-
-
-@app.post("/admin/disbursements/{app_id}")
-async def process_disbursement(
-    app_id: str,
-    transaction_ref: str,
-    remarks: str = None,
-    admin = Depends(auth.require_admin()),
-    db: AsyncSession = Depends(database.get_db)
-):
-    """Process disbursement for an approved loan"""
-    from uuid import UUID as PyUUID
-    
-    # Convert app_id to UUID
-    try:
-        app_uuid = PyUUID(app_id)
-    except ValueError:
-        raise HTTPException(status_code=400, detail="Invalid application ID format")
-    
-    # Get the application
-    app_result = await db.execute(
-        select(models.LoanApplication, models.LoanPrediction)
-        .outerjoin(models.LoanPrediction, models.LoanApplication.id == models.LoanPrediction.application_id)
-        .where(models.LoanApplication.id == app_uuid)
-    )
-    row = app_result.first()
-    
-    if not row:
-        raise HTTPException(status_code=404, detail="Application not found")
-    
-    app, pred = row
-    
-    # Allow disbursement for APPROVED and PENDING_REVIEW (admin override)
-    if not pred or pred.decision not in ["APPROVED", "PENDING_REVIEW"]:
-        raise HTTPException(status_code=400, detail="Only approved or pending-review loans can be disbursed")
-    
-    # Check if already disbursed
-    existing = await db.execute(
-        select(models.Disbursement).where(models.Disbursement.application_id == app_uuid)
-    )
-    if existing.scalar():
-        raise HTTPException(status_code=400, detail="Loan already disbursed")
-    
-    # Create disbursement record
-    disbursement = models.Disbursement(
-        application_id=app.id,
-        user_id=app.user_id,
-        amount=app.loan_amount,
-        transaction_ref=transaction_ref,
-        status="COMPLETED",
-        processed_by=admin.id,
-        remarks=remarks,
-        processed_at=datetime.now()
-    )
-    
-    db.add(disbursement)
-    await db.flush()  # assigns disbursement.id for the lifecycle event
-    
-    # AGREEMENT_SIGNED -> DISBURSED (409 from any other status); the prediction is not changed
-    await lifecycle.transition(
-        db,
-        app,
-        lifecycle.DISBURSED,
-        actor_type="admin",
-        actor_id=admin.id,
-        event_type="DISBURSED",
-        reason=f"Loan disbursed, transaction reference {transaction_ref}",
-        details={"disbursement_id": disbursement.id, "amount": app.loan_amount},
-        action="disburse the loan",
-    )
-    
-    # GENERATE COMPLETE EMI SCHEDULE
-    # Create Repayment entries for the full tenure with status "DUE"
-    from dateutil.relativedelta import relativedelta
-    
-    # Convert loan duration (months) to integer
-    duration_months = int(app.loan_duration) if app.loan_duration else 12
-    emi_amount = pred.emi if pred.emi else (app.loan_amount / duration_months) # Fallback simple calculation
-    
-    # Calculate interest component (simplified amortization)
-    # For a real bank, this would use the exact amortization schedule. 
-    # Here we use flat interest for simplicity or the stored values if available.
-    
-    start_date = datetime.now().date()
-    
-    for i in range(1, duration_months + 1):
-        # Due date is exactly i months from today
-        due_date = start_date + relativedelta(months=i)
-        
-        repayment = models.Repayment(
-            application_id=app.id,  # Fixed: use application_id, not user_id
-            emi_number=i,
-            due_date=due_date,
-            emi_amount=emi_amount,
-            principal_component=emi_amount * 0.8, # Estimated
-            interest_component=emi_amount * 0.2, # Estimated
-            outstanding_principal=app.loan_amount - (emi_amount * 0.8 * i), # Estimated
-            payment_status="DUE",
-            payment_date=None,
-            late_fee=0
-        )
-        db.add(repayment)
-
-    await db.commit()
-    
-    return {"message": "Disbursement processed successfully", "disbursement_id": str(disbursement.id)}
 
 
 @app.get("/admin/documents")

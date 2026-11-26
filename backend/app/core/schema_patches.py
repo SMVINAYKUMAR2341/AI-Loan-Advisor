@@ -22,6 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection
 
 import models
 from app import lifecycle
+from app.disbursement import FAILED as DISBURSEMENT_FAILED, UTR_SEQUENCE
 from app.core.audit import append_audit_event
 from app.core.audit_chain import canonical_timestamp, to_jsonable
 from app.core.settings import get_settings
@@ -779,6 +780,75 @@ async def _create_report_qr_tokens(conn: AsyncConnection) -> None:
             logger.info("Created index %s", name)
 
 
+DISBURSEMENT_COLUMNS = (
+    ("utr", "VARCHAR(22)"),
+    ("idempotency_key", "VARCHAR(100)"),
+    ("idempotency_fingerprint", "VARCHAR(64)"),
+)
+DISBURSEMENT_ONE_ACTIVE_INDEX = "uq_disbursements_one_active"
+DISBURSEMENT_INDEXES = (
+    ("uq_disbursements_utr",
+     "CREATE UNIQUE INDEX IF NOT EXISTS uq_disbursements_utr ON disbursements (utr)"),
+    ("uq_disbursements_idempotency_key",
+     "CREATE UNIQUE INDEX IF NOT EXISTS uq_disbursements_idempotency_key "
+     "ON disbursements (idempotency_key) WHERE idempotency_key IS NOT NULL"),
+)
+
+
+async def _add_disbursement_safeguards(conn: AsyncConnection) -> None:
+    """UTR and Idempotency-Key columns, one disbursement that is not FAILED per
+    application, and the UTR number sequence (bugfix 2.39, 2.40)."""
+    for column, column_type in DISBURSEMENT_COLUMNS:
+        if not await _column_exists(conn, "disbursements", column):
+            await conn.execute(text(
+                f"ALTER TABLE disbursements ADD COLUMN IF NOT EXISTS {column} {column_type} NULL"
+            ))
+            logger.info("Added disbursements.%s", column)
+
+    for name, ddl in DISBURSEMENT_INDEXES:
+        if not await _index_exists(conn, name):
+            await conn.execute(text(ddl))
+            logger.info("Created index %s", name)
+
+    if not await _index_exists(conn, DISBURSEMENT_ONE_ACTIVE_INDEX):
+        duplicates = await conn.execute(
+            text("""
+                SELECT application_id, array_agg(id ORDER BY created_at, id) AS disbursement_ids
+                FROM disbursements
+                WHERE status IS DISTINCT FROM :failed
+                GROUP BY application_id
+                HAVING count(*) > 1
+                ORDER BY application_id
+                LIMIT 20
+            """),
+            {"failed": DISBURSEMENT_FAILED},
+        )
+        rows = list(duplicates.mappings())
+        if rows:
+            listed = "; ".join(
+                f"application {row['application_id']}: disbursements "
+                + ", ".join(str(disbursement_id) for disbursement_id in row["disbursement_ids"])
+                for row in rows
+            )
+            raise SchemaPatchError(
+                f"Cannot create {DISBURSEMENT_ONE_ACTIVE_INDEX}: these loan applications have more "
+                f"than one disbursement that is not {DISBURSEMENT_FAILED}: {listed}. Decide which "
+                f"payout is real, set the others to {DISBURSEMENT_FAILED}, then start the backend again."
+            )
+        await conn.execute(text(f"""
+            CREATE UNIQUE INDEX IF NOT EXISTS {DISBURSEMENT_ONE_ACTIVE_INDEX}
+            ON disbursements (application_id)
+            WHERE status IS DISTINCT FROM '{DISBURSEMENT_FAILED}'
+        """))
+        logger.info("Created index %s", DISBURSEMENT_ONE_ACTIVE_INDEX)
+
+    if not await _relation_exists(conn, UTR_SEQUENCE):
+        await conn.execute(text(
+            f"CREATE SEQUENCE IF NOT EXISTS {UTR_SEQUENCE} MINVALUE 1 MAXVALUE 999999 CYCLE"
+        ))
+        logger.info("Created sequence %s", UTR_SEQUENCE)
+
+
 # Applied in order. Append new patches at the end.
 PATCHES = (
     _add_loan_application_idempotency,
@@ -789,6 +859,7 @@ PATCHES = (
     _add_loan_application_lifecycle_status,
     _make_predictions_and_reviews_append_only,
     _create_report_qr_tokens,
+    _add_disbursement_safeguards,
 )
 
 
