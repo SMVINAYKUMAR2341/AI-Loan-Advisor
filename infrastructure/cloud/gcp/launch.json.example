@@ -1,0 +1,9 @@
+{
+  "account": "replace-with-project-id",
+  "namespace": "loan-advisor",
+  "registry": "",
+  "storage_class": "",
+  "storage_size": "1Ti",
+  "min_api": 2,
+  "max_api": 6
+}

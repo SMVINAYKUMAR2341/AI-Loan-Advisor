@@ -1,0 +1,21 @@
+{
+  "accuracy": 0.9017777777777778,
+  "roc_auc": 0.9602141785714285,
+  "confusion": [
+    [
+      6600,
+      400
+    ],
+    [
+      484,
+      1516
+    ]
+  ],
+  "baseline": 0.7777777777777778,
+  "brier": 0.06559971767338982,
+  "training_rows": 36000,
+  "holdout_rows": 9000,
+  "dataset_sha256": "c10045e224229a51a56e3d7d3c5e55048884a6b6d078f9f55ec872e8dffba472",
+  "split": "stratified random seed 42 before preprocessing and SMOTE",
+  "scope": "Offline candidate only. Class IDs 0 and 1. Not a lender validation."
+}

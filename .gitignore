@@ -61,3 +61,26 @@ backend/setup_admin_login.py
 backend/inspect_review_schema.py
 backend/test_officer_review_flow.py
 backend/uploads/
+
+/storage/
+/uploads/
+*.bak
+*.before_cleanup
+backend/scripts/local/
+*.tsbuildinfo
+
+# Local deployment inputs, infrastructure state and generated output
+**/.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+*.tfvars.json
+*.tfplan
+/infrastructure/runtime.env
+/infrastructure/release.yaml
+/report-qa/
+/report-qa.zip
+.ruff_cache/
+/infrastructure/cloud/*/launch.json
+/infrastructure/cloud/*/runtime.env
+/infrastructure/cloud/*/release.yaml

@@ -2,8 +2,7 @@
 
 ``build_report_data`` maps an application, its customer and its ML prediction
 to the two arguments of ``report_generator.generate_loan_report_pdf``, and
-``render_report_pdf`` renders them, so every report endpoint produces the same
-PDF content for the same application (bugfix 2.9). The decision shown comes
+``render_report_pdf`` renders them, with a redacted projection for QR shares. The decision shown comes
 from ``loan_applications.lifecycle_status``.
 
 A report QR code links to ``GET /shared-report/{token}``. The token is random
@@ -15,22 +14,28 @@ expires or is revoked.
 
 from __future__ import annotations
 
+from app.services import pdf_client
 import hashlib
 import secrets
+import json
+import re
+from collections import OrderedDict
+from dataclasses import asdict, replace
+from threading import Lock
+from time import monotonic
+from app.services.affordability import obligations
+from app.services.report_math import rupees
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from typing import Optional
 
 from sqlalchemy import select
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import joinedload
 
-import models
-import report_generator
+from app import models
+from app.services import report_generator
 from app import lifecycle
 from app.core.settings import get_settings
-
-# Monthly income used for the ratios and the credit score when the application has none.
-DEFAULT_MONTHLY_INCOME = 50000
 
 # Longest token that find_qr_token looks up; issued tokens have 43 characters.
 MAX_QR_TOKEN_LENGTH = 128
@@ -58,7 +63,7 @@ class ReportApplicant:
     loan_duration: Optional[int]
 
 
-async def load_application(db, application_id, *, user_id=None):
+async def load_application(db, application_id, *, user_id=None, include_terms=True):
     """The application with its customer and prediction loaded, or None.
 
     With ``user_id``, an application of another customer is None as well.
@@ -66,32 +71,65 @@ async def load_application(db, application_id, *, user_id=None):
     query = (
         select(models.LoanApplication)
         .options(
-            selectinload(models.LoanApplication.user),
-            selectinload(models.LoanApplication.prediction),
+            joinedload(models.LoanApplication.user),
+            joinedload(models.LoanApplication.prediction),
         )
         .where(models.LoanApplication.id == application_id)
     )
     if user_id is not None:
         query = query.where(models.LoanApplication.user_id == user_id)
-    return (await db.execute(query)).scalars().first()
+    if not include_terms:
+        return (await db.execute(query)).scalars().first()
+
+    # Fetch only structured terms, never signed documents or narrative.
+    a, g = models.LoanApplication, models.LoanAgreement
+    query = query.outerjoin(g, (g.application_id == a.id) & (g.user_id == a.user_id)).add_columns(
+        g.agreement_version, g.loan_amount, g.interest_rate, g.tenure_months,
+        g.emi_amount, g.processing_fee, g.total_payable, g.consent_given,
+    )
+    row = (await db.execute(query)).first()
+    if row is None:
+        return None
+    application = row[0]
+    application._report_terms = _terms(*row[1:])
+    return application
+
+
+def _terms(version, amount, rate, months, emi, fee, total, consent):
+    if not version:
+        return {}
+    values = {"Agreement version": version, "Borrower consent": "Recorded" if consent else "Pending"}
+    for label, value in (("Loan amount", amount), ("Monthly EMI", emi),
+                         ("Processing fee", fee), ("Total payable", total)):
+        if value is not None:
+            values[label] = rupees(value)
+    if rate is not None:
+        values["Annual interest"] = f"{rate:g}%"
+    if months:
+        values["Tenure"] = f"{months} months"
+    return values
+
+
+def _masked(value):
+    if not value:
+        return None
+    return "****" + (str(value)[-4:] if len(str(value)) > 4 else "")
 
 
 def _applicant(application) -> ReportApplicant:
     user = application.user
-    address = None
-    if user.address_line1:
-        address = f"{user.address_line1 or ''}, {user.city or ''}, {user.state or ''} - {user.pincode or ''}"
+    address = ", ".join(filter(None, [user.city, user.state]))
     return ReportApplicant(
         id=str(application.id),
-        full_name=f"{user.first_name} {user.last_name}" if user.first_name else "Valued Customer",
-        email=user.email,
-        mobile_number=user.mobile_number,
-        customer_id=user.customer_id,
-        date_of_birth=user.date_of_birth,
+        full_name=" ".join(filter(None, [user.first_name, user.last_name])) or "Not available",
+        email=user.email[:1] + "***@***" if user.email else None,
+        mobile_number=_masked(user.mobile_number),
+        customer_id=_masked(user.customer_id),
+        date_of_birth=None,
         gender=user.gender or application.gender,
         age=application.age,
-        address=address,
-        pan_number=user.pan_number,
+        address=address or None,
+        pan_number=None,
         kyc_verified=user.kyc_verified,
         loan_amount=application.loan_amount,
         monthly_income=application.monthly_income,
@@ -102,43 +140,64 @@ def _applicant(application) -> ReportApplicant:
 
 
 def _analysis(application) -> dict:
-    # Imported on first use, as before: loan_advisor loads the ML model.
-    from loan_advisor import CreditScoreEstimator  # noqa: PLC0415
-
     prediction = application.prediction
-    monthly_income = application.monthly_income or DEFAULT_MONTHLY_INCOME
-    monthly_debt = application.monthly_debt_payments or 0
+    monthly_income = application.monthly_income
+    monthly_debt = application.monthly_debt_payments
     emi = prediction.emi
-    emi_to_income = (emi / monthly_income * 100) if monthly_income > 0 and emi else 0
-    debt_to_income = ((monthly_debt + (emi or 0)) / monthly_income * 100) if monthly_income > 0 else 0
+    emi_to_income = debt_to_income = None
+    if monthly_income and monthly_income > 0 and emi is not None and emi >= 0:
+        emi_to_income = round(100 * emi / monthly_income, 2)
+        if monthly_debt is not None and monthly_debt >= 0:
+            debt_to_income = obligations(monthly_income, monthly_debt, emi)["foir"]
 
-    # CIBIL-style weighted estimate from the application's profile.
-    credit_min, credit_max, credit_rating = CreditScoreEstimator.estimate({
-        "monthly_income": monthly_income,
-        "debt_to_income_ratio": monthly_debt / monthly_income if monthly_income > 0 else 0.5,
-        "employment_status": application.employment_status or "Employed",
-        "job_tenure": application.job_tenure or 2,
-        "experience": application.experience or 5,
-        "age": application.age or 30,
-        "home_ownership_status": application.home_ownership_status or "Rent",
-        "education_level": application.education_level or "Bachelor",
-    })
+    # Do not re-run estimation or substitute profile defaults for missing inputs.
+    band = re.fullmatch(r"(\d{3})\s*[-–]\s*(\d{3})", (prediction.credit_score_band or "").strip())
+    score = None
+    if band:
+        low, high = map(int, band.groups())
+        if 300 <= low <= high <= 900:
+            score = (low + high) // 2
+    rules_only = prediction.model_version == "rules_only"
+    probability = prediction.approval_probability
+    if rules_only or probability is None or not 0 <= probability <= 100:
+        probability = None
 
+    # Existing radar scale. Income level is only a proxy for stability.
+    risk = {
+        "credit": (score - 300) / 6 if score is not None else None,
+        "income": monthly_income / 1000 if monthly_income is not None and monthly_income >= 0 else None,
+        "debt": 100 - debt_to_income if debt_to_income is not None else None,
+        "emi": 100 - emi_to_income if emi_to_income is not None else None,
+        "overall": probability,
+    }
+    basis = {
+        "credit": "Estimated band midpoint, 300–900",
+        "income": "Income level per ₹1,000 (proxy)",
+        "debt": "100 minus debt payments / income (%)",
+        "emi": "100 minus EMI / income (%)",
+        "overall": "Model approval score (%)",
+    }
     return {
+        "created_at": application.created_at.date().isoformat() if application.created_at else None,
+        "debt": monthly_debt,
+        "terms": getattr(application, "_report_terms", {}),
+        "rules_only": rules_only,
+        "risk": {k: round(min(100, max(0, v)), 2) if v is not None else None for k, v in risk.items()},
+        "risk_basis": {k: basis[k] if v is not None else "Not available" for k, v in risk.items()},
         "decision": lifecycle.decision_for(application.lifecycle_status, prediction.decision),
         "lifecycle_status": application.lifecycle_status,
         "decision_reason": prediction.decision_reason,
-        "approval_probability": prediction.approval_probability,
+        "approval_probability": probability,
         "loan_details": {
             "amount": application.loan_amount,
-            "duration_years": application.loan_duration // 12 if application.loan_duration else 0,
+            "duration_years": application.loan_duration / 12 if application.loan_duration else None,
         },
         "loan_purpose": application.loan_purpose,
         "interest_rate": {"annual": prediction.interest_rate},
         "emi": {
             "monthly": emi,
             "total_repayment": prediction.total_repayment,
-            "total_interest": (prediction.total_repayment or 0) - (application.loan_amount or 0),
+            "total_interest": prediction.total_interest,
         },
         "income_analysis": {
             "monthly_income": monthly_income,
@@ -146,8 +205,8 @@ def _analysis(application) -> dict:
             "debt_to_income_ratio": debt_to_income,
         },
         "credit_score": {
-            "score": (credit_min + credit_max) // 2,  # midpoint of the estimated range
-            "rating": credit_rating,
+            "score": score,
+            "rating": prediction.credit_rating,
         },
         "explanations": prediction.shap_summary if prediction.shap_summary else [],
     }
@@ -162,10 +221,49 @@ def build_report_data(application) -> tuple[ReportApplicant, dict]:
     return _applicant(application), _analysis(application)
 
 
-def render_report_pdf(application) -> bytes:
-    """The loan analysis report PDF of an application (see ``build_report_data``)."""
+# Private process cache. Serialize misses for the legacy plotter with global state.
+_cache = OrderedDict()
+_cache_lock = Lock()
+_render_locks = [Lock() for _ in range(64)]
+
+
+def _lookup(key):
+    with _cache_lock:
+        now = monotonic()
+        for old in list(_cache):
+            if _cache[old][0] <= now:
+                del _cache[old]
+        if key in _cache:
+            _cache.move_to_end(key)
+            return _cache[key][1]
+
+
+def render_report_pdf(application, *, audience="owner", actor_id=None) -> bytes:
+    """Call only after authorization. Fingerprint all visible inputs on each request."""
     applicant, analysis = build_report_data(application)
-    return bytes(report_generator.generate_loan_report_pdf(applicant, analysis))
+    if audience == "share":
+        applicant = replace(applicant, full_name="Withheld", customer_id=None, email=None,
+                            mobile_number=None, gender=None, age=None, address=None,
+                            employment_status=None, kyc_verified=None)
+        analysis.update(decision_reason=None, explanations=[], terms={})
+    payload = json.dumps([audience, str(actor_id), str(application.user_id), asdict(applicant), analysis],
+                         sort_keys=True, allow_nan=False, default=str)
+    key = hashlib.sha256(payload.encode()).digest()
+    cached = _lookup(key)
+    if cached is not None:
+        return cached
+    with _render_locks[key[0] % len(_render_locks) if pdf_client.enabled() else 0]:
+        cached = _lookup(key)
+        if cached is not None:
+            return cached
+        pdf = (pdf_client.request_pdf("report", applicant=asdict(applicant), analysis=analysis)
+               if pdf_client.enabled() else bytes(report_generator.generate_loan_report_pdf(applicant, analysis)))
+        if pdf.startswith(b"%PDF-") and len(pdf) <= 2 * 1024 * 1024:
+            with _cache_lock:
+                _cache[key] = (monotonic() + 180, pdf)
+                while len(_cache) > 16:
+                    _cache.popitem(last=False)
+        return pdf
 
 
 def qr_token_hash(token: str) -> str:

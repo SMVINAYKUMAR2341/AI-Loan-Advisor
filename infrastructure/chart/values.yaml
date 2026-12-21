@@ -1,0 +1,43 @@
+# Images must be pushed before install. Pin each release to a unique tag or digest.
+images:
+  api: registry.invalid/loan-api:example
+  customer: registry.invalid/loan-customer:example
+  admin: registry.invalid/loan-admin:example
+imagePullSecret: ""
+secretName: loan-runtime
+# A pre-provisioned ReadWriteMany claim in the release namespace.
+storageClaim: loan-storage
+rollout: initial
+minApi: 2
+maxApi: 6
+minWeb: 2
+maxWeb: 4
+targetCPU: 65
+resources:
+  api:
+    requests: { cpu: "1", memory: 2Gi }
+    limits: { cpu: "2", memory: 4Gi }
+  web:
+    requests: { cpu: 100m, memory: 96Mi }
+    limits: { cpu: 500m, memory: 256Mi }
+# Leave disabled for a private deployment, or configure an existing TLS ingress.
+ingress:
+  enabled: false
+  className: ""
+  tlsSecret: ""
+  customerHost: ""
+  adminHost: ""
+  annotations: {}
+
+# Enable after configuring SMTP credentials in secretName.
+reminderWorkers: 0
+privateWorkers:
+  prediction: 0
+  ocr: 0
+  pdf: 0
+
+# Per role, 0 or equal to privateWorkers keeps fixed replicas. A larger
+# maximum requires a positive minimum and the Kubernetes CPU metrics API.
+# Example for HA OCR: privateWorkers.ocr=2 and privateWorkerMax.ocr=6.
+# A singleton budget blocks voluntary eviction until another pod is ready.
+privateWorkerMax: {prediction: 0, ocr: 0, pdf: 0}

@@ -45,14 +45,16 @@ import json
 import uuid
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import Decimal
 from typing import Any, Iterable, Optional, Sequence
 
-from dateutil.relativedelta import relativedelta
 from fastapi import HTTPException, status as http_status
 from sqlalchemy import func, select, text
 
-import models
+from app.services.emi_schedule import (
+    Instalment, Terms, agreement_terms, build_emi_schedule, formula_emi, money, rupees,
+)
+from app import models
 from app import lifecycle
 from app.core.settings import get_settings
 
@@ -73,7 +75,6 @@ BUSINESS_TZ = timezone(timedelta(hours=5, minutes=30), "IST")
 # Largest accepted gap between the agreement's EMI and the EMI that its terms give.
 EMI_TOLERANCE = Decimal("1.00")
 
-_PAISA = Decimal("0.01")
 _EPOCH = datetime.min.replace(tzinfo=timezone.utc)
 # disbursements.bank_name holds 100 characters; bank_account_details.bank_name holds 255.
 _BANK_NAME_LENGTH = 100
@@ -85,15 +86,6 @@ _DOCUMENT_STATE_TEXT = {
 }
 
 
-def money(value) -> Decimal:
-    """A rupee amount as a Decimal rounded half up to the paisa."""
-    return Decimal(str(value)).quantize(_PAISA, rounding=ROUND_HALF_UP)
-
-
-def rupees(value) -> str:
-    return f"Rs.{money(value):,.2f}"
-
-
 def business_date(moment: datetime) -> date:
     """The disbursement date of a payout made at ``moment``."""
     return moment.astimezone(BUSINESS_TZ).date()
@@ -102,81 +94,6 @@ def business_date(moment: datetime) -> date:
 # ---------------------------------------------------------------------------
 # Agreement terms and EMI schedule
 # ---------------------------------------------------------------------------
-
-@dataclass(frozen=True)
-class Terms:
-    """The loan agreement's figures that the payout and its EMI schedule use."""
-
-    principal: Decimal
-    processing_fee: Decimal
-    net_amount: Decimal  # principal minus processing fee: the amount paid out
-    annual_rate: Decimal  # percent per year
-    tenure_months: int
-    emi: Decimal
-
-
-@dataclass(frozen=True)
-class Instalment:
-    number: int
-    due_date: date
-    emi: Decimal
-    principal: Decimal
-    interest: Decimal
-    outstanding: Decimal  # principal still owed after this instalment
-
-
-def agreement_terms(agreement) -> Terms:
-    principal = money(agreement.loan_amount)
-    fee = money(agreement.processing_fee or 0)
-    return Terms(
-        principal=principal,
-        processing_fee=fee,
-        net_amount=principal - fee,
-        annual_rate=Decimal(str(agreement.interest_rate)),
-        tenure_months=int(agreement.tenure_months),
-        emi=money(agreement.emi_amount),
-    )
-
-
-def formula_emi(principal: Decimal, annual_rate: Decimal, tenure_months: int) -> Decimal:
-    """P * r * (1 + r)^n / ((1 + r)^n - 1), rounded to the paisa; P / n without interest."""
-    rate = annual_rate / Decimal(1200)
-    if rate == 0:
-        return money(principal / tenure_months)
-    growth = (1 + rate) ** tenure_months
-    return money(principal * rate * growth / (growth - 1))
-
-
-def build_emi_schedule(terms: Terms, disbursed_on: date) -> list[Instalment]:
-    """The instalments of ``terms`` for a loan disbursed on ``disbursed_on`` (module docstring).
-
-    Raises ValueError when the EMI does not repay the principal over the tenure.
-    """
-    rate = terms.annual_rate / Decimal(1200)
-    outstanding = terms.principal
-    schedule = []
-    for number in range(1, terms.tenure_months + 1):
-        interest = money(outstanding * rate)
-        if number < terms.tenure_months:
-            principal = terms.emi - interest
-            if principal <= 0 or principal > outstanding:
-                raise ValueError(
-                    f"an EMI of {rupees(terms.emi)} does not repay {rupees(terms.principal)} "
-                    f"at {terms.annual_rate}% over {terms.tenure_months} months"
-                )
-        else:
-            principal = outstanding
-        outstanding -= principal
-        schedule.append(Instalment(
-            number=number,
-            due_date=disbursed_on + relativedelta(months=number),
-            emi=principal + interest,
-            principal=principal,
-            interest=interest,
-            outstanding=outstanding,
-        ))
-    return schedule
-
 
 def terms_problem(terms: Terms) -> Optional[str]:
     """Why an EMI schedule cannot be built from the agreement's terms, or None."""
@@ -347,6 +264,8 @@ def _bank_check(account) -> Check:
     if account is None:
         return Check(code, label, False, "The customer has not added a bank account for this application.")
     described = f"{account.bank_name} account {account.account_number_masked} (IFSC {account.ifsc_code})"
+    if account.requires_reentry:
+        return Check(code, label, False, "The customer must re-enter and verify the bank account before disbursement.")
     if not account.is_verified:
         return Check(code, label, False, f"The bank account {described} is not verified.")
     return Check(code, label, True, f"The payout goes to the verified {described}.")
@@ -408,6 +327,17 @@ async def evaluate(db, application) -> Evaluation:
         _bank_check(account),
         _not_disbursed_check(existing, int(instalments or 0)),
     )
+    from app.services import underwriting
+    if agreement and getattr(agreement, "agreement_version", "") in ("v4.0", "v4.1", "v4.2", "v4.3"):
+        from app.services.instruments import blockers
+        pending = await blockers(db, agreement, account, verify_files=True)
+        checks += (Check("INSTRUMENTS", "Independent instruments", not pending,
+                         ", ".join(pending) or "Officer review complete"),)
+    if underwriting.enabled(application):
+        _, case = await underwriting.fetch(db, application)
+        pending = underwriting.outstanding(application, case)
+        checks += (Check("UNDERWRITING", "Security and signatures", not pending,
+                         ", ".join(pending) or "All requirements met"),)
     return Evaluation(
         application=application,
         checks=checks,

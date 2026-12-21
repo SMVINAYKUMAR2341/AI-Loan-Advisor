@@ -1,0 +1,36 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: loan-migrate
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 720
+  template:
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsUser: 10001
+        runAsGroup: 10001
+        runAsNonRoot: true
+        seccompProfile: { type: RuntimeDefault }
+      {{- with .Values.imagePullSecret }}
+      imagePullSecrets: [{ name: {{ . | quote }} }]
+      {{- end }}
+      containers:
+        - name: migrate
+          image: {{ .Values.images.api | quote }}
+          imagePullPolicy: IfNotPresent
+          command: ["python", "scripts/migrate.py"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: {drop: ["ALL"]}
+          envFrom:
+            - secretRef: {name: {{ .Values.secretName | quote }}}
+          env:
+            - {name: ENVIRONMENT, value: production}
+          resources: {{- .Values.resources.api | toYaml | nindent 12 }}

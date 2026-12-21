@@ -117,9 +117,9 @@ class DatabaseSettings(BaseSettings):
     database_url: Optional[str] = Field(default=None, repr=False, validate_default=True)
 
     # Pool tuning. As before, numbers below the minimum are raised to it.
-    db_pool_size: int = 40
-    db_max_overflow: int = 80
-    db_pool_timeout: int = 30
+    db_pool_size: int = 5
+    db_max_overflow: int = 2
+    db_pool_timeout: int = 5
     db_pool_recycle: int = 1800
     db_command_timeout: int = 60
     db_connect_timeout: int = 30
@@ -272,7 +272,9 @@ class Settings(DatabaseSettings):
     cloudinary_api_secret: Optional[str] = Field(default=None, repr=False)
 
     # ML prediction back-pressure. As before, numbers below the minimum are raised to it.
-    prediction_max_concurrency: int = 100
+    prediction_max_concurrency: int = 2
+    prediction_max_waiting: int = Field(default=4, ge=0, le=1024)
+    prediction_execution_timeout_seconds: float = Field(default=15.0, gt=0, le=120)
     prediction_queue_timeout_seconds: float = 2.0
 
     # CORS (3.3): today's origins and origin regex unless configured.

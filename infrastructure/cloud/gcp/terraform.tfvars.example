@@ -1,0 +1,13 @@
+project_id    = "replace-with-project-id"
+region        = "asia-south1"
+cluster_name  = "loan-advisor"
+operator_cidr = "203.0.113.10/32" # Replace with your actual public egress IP.
+min_nodes     = 3
+max_nodes     = 9
+
+# Enable file.googleapis.com, artifactregistry.googleapis.com,
+# sqladmin.googleapis.com and servicenetworking.googleapis.com first.
+enable_database = true
+database_tier   = "db-custom-2-7680"
+enable_registry = true
+# storage_bucket_name = "replace-with-globally-unique-name"

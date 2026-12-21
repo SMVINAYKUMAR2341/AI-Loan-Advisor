@@ -1,0 +1,24 @@
+subscription_id = "00000000-0000-0000-0000-000000000000"
+cluster_name    = "loan-advisor-aks"
+location        = "centralindia"
+node_vm_size    = "Standard_D4s_v5"
+min_nodes       = 2
+max_nodes       = 6
+
+# Uncomment independently. Replace globally unique names and group details.
+# registry_name  = "loanexample12345"
+# enable_storage = true # Set PVC storageClassName to azurefile-csi and accessModes to [ReadWriteMany].
+# For password access inject TF_VAR_database_admin_password from a secret manager.
+# Bootstrap a separate least-privilege application role in loan over private TLS.
+# The Entra group pair can be used alongside or instead of admin_login.
+# database = {
+#   name             = "loan-pg-example12345"
+#   admin_login      = "loanadmin"
+#   password_version = 1 # Increment on rotation.
+#   admin_group_id   = "00000000-0000-0000-0000-000000000000"
+#   admin_group_name = "Loan PostgreSQL Administrators"
+#   network_cidr     = "172.28.0.0/24"
+#   primary_zone     = "1"
+#   standby_zone     = "2"
+#   sku              = "GP_Standard_D2ds_v5"
+# }

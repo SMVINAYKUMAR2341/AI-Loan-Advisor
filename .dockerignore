@@ -1,0 +1,22 @@
+# The API context contains only runtime sources, catalog, OCR fixture, fonts and trained artifacts.
+**
+!database/migrations/repayment_receipts.sql
+!backend/requirements.txt
+!backend/*.py
+!backend/mock_bank_transactions.json
+!backend/app/**/*.py
+!backend/app/services/catalog_seed.json
+!backend/app/services/fonts/*.ttf
+!backend/app/services/fonts/LICENSE.txt
+!backend/app/ml/artifacts/loan_model.joblib
+!backend/app/ml/artifacts/loan_encoders.joblib
+!backend/app/ml/artifacts/loan_scaler.joblib
+backend/**/__pycache__/
+backend/**/.venv/
+backend/**/venv/
+backend/**/uploads/
+**/.env*
+**/*credentials*
+**/*secrets*
+
+!backend/scripts/migrate.py

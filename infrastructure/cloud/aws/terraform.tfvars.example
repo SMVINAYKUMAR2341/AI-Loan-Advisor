@@ -1,0 +1,13 @@
+region                     = "ap-south-1"
+cluster_name               = "loan-advisor"
+private_subnet_ids         = ["subnet-0123456789abcdef0", "subnet-0fedcba9876543210"]
+operator_security_group_id = "sg-0123456789abcdef0"
+operator_role_arn          = "arn:aws:iam::123456789012:role/LoanInfrastructureAdmin"
+min_nodes                  = 2
+max_nodes                  = 6
+
+enable_database         = false
+database_instance_class = "db.m6i.large"
+enable_registry         = false
+enable_storage          = false
+# Set enable_storage = true to install loan-efs before applying pvc.example.yaml in the release namespace.

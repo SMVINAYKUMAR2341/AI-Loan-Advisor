@@ -1,0 +1,127 @@
+{{- if or (lt (int .Values.minApi) 1) (lt (int .Values.maxApi) (int .Values.minApi)) (lt (int .Values.minWeb) 1) (lt (int .Values.maxWeb) (int .Values.minWeb)) }}
+{{- fail "Replica minima must be positive and no larger than their maxima" }}
+{{- end }}
+{{- range $name := list "api" "customer" "admin" }}
+{{- $api := eq $name "api" }}
+{{- $min := ternary $.Values.minApi $.Values.minWeb $api }}
+{{- $max := ternary $.Values.maxApi $.Values.maxWeb $api }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+spec:
+  selector: { app: {{ $name }} }
+  ports:
+    - { name: http, port: 8080, targetPort: http }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+spec:
+  revisionHistoryLimit: 3
+  strategy:
+    rollingUpdate: { maxSurge: 1, maxUnavailable: 0 }
+  selector:
+    matchLabels: { app: {{ $name }} }
+  template:
+    metadata:
+      labels: { app: {{ $name }} }
+      annotations:
+        loan-advisor/rollout: {{ $.Values.rollout | quote }}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 90
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile: { type: RuntimeDefault }
+      {{- with $.Values.imagePullSecret }}
+      imagePullSecrets: [{ name: {{ . | quote }} }]
+      {{- end }}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels: { app: {{ $name }} }
+      containers:
+        - name: {{ $name }}
+          image: {{ index $.Values.images $name | quote }}
+          imagePullPolicy: IfNotPresent
+          ports: [{ name: http, containerPort: 8080 }]
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: { drop: ["ALL"] }
+          resources: {{- index $.Values.resources (ternary "api" "web" $api) | toYaml | nindent 12 }}
+          {{- if $api }}
+          envFrom:
+            - secretRef: { name: {{ $.Values.secretName | quote }} }
+          env:
+            - { name: ENVIRONMENT, value: production }
+            - { name: PORT, value: "8080" }
+            - { name: LOAN_STORAGE_DIR, value: /app/storage }
+            - { name: WEB_CONCURRENCY, value: "1" }
+            {{- range $role, $count := $.Values.privateWorkers }}
+            {{- if gt (int $count) 0 }}
+            {{- $pdf := eq $role "pdf" }}
+            - name: {{ ternary "PDF_WORKER_URL" (printf "%s_SERVICE_URL" (upper $role)) $pdf }}
+              value: "http://{{ $.Release.Name }}-{{ $role }}:{{ ternary "8092" "8091" $pdf }}"
+            {{- end }}
+            {{- end }}
+          {{- end }}
+          startupProbe:
+            httpGet: { path: {{ ternary "/livez" "/healthz" $api }}, port: http }
+            periodSeconds: 5
+            failureThreshold: 60
+            timeoutSeconds: 3
+          readinessProbe:
+            httpGet: { path: {{ ternary "/readyz" "/" $api }}, port: http }
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet: { path: {{ ternary "/livez" "/healthz" $api }}, port: http }
+            periodSeconds: 20
+            timeoutSeconds: 5
+          volumeMounts:
+            - { name: tmp, mountPath: /tmp }
+            {{- if $api }}
+            - { name: storage, mountPath: /app/storage }
+            {{- end }}
+      volumes:
+        - name: tmp
+          emptyDir: { sizeLimit: 1Gi }
+        {{- if $api }}
+        - name: storage
+          persistentVolumeClaim:
+            claimName: {{ $.Values.storageClaim | quote }}
+        {{- end }}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata: { name: {{ $name }} }
+spec:
+  scaleTargetRef: { apiVersion: apps/v1, kind: Deployment, name: {{ $name }} }
+  minReplicas: {{ $min }}
+  maxReplicas: {{ $max }}
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 300
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target: { type: Utilization, averageUtilization: {{ $.Values.targetCPU }} }
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata: { name: {{ $name }} }
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels: { app: {{ $name }} }
+{{- end }}
