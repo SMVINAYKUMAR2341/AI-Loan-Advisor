@@ -456,3 +456,55 @@ Run synthetic validation from the root in PowerShell.
 
     $env:PYTHONPATH = "backend"
     python -m pytest validation/test_internal_pdf_lane.py -q
+
+## Previous portal screens and workflow diagrams
+
+The visual references from the earlier project version are retained below. They document the customer portal, admin portal, KYC review, agreements, repayments and support workflows. The images are reference material only. The live UI is served by the React applications in `frontend/customer` and `frontend/admin`.
+
+### Customer portal
+
+![Customer dashboard](docs/screenshots/dashboard.png)
+
+![Loan application](docs/screenshots/apply-loan.png)
+
+![Loan form](docs/screenshots/loan-form.png)
+
+![My loans](docs/screenshots/my-loans.png)
+
+![Loan analysis](docs/screenshots/loan-analysis.png)
+
+![Profile settings](docs/screenshots/profile-settings.png)
+
+### Admin portal
+
+![Admin login](docs/screenshots/admin-login.jpg)
+
+![Admin dashboard](docs/screenshots/admin-dashboard.jpg)
+
+![Admin applications](docs/screenshots/admin-loan-applications.jpg)
+
+![Admin loan details](docs/screenshots/admin-loan-details.png)
+
+![Admin disbursement](docs/screenshots/admin-loan-disbursement.jpg)
+
+### Workflow diagrams
+
+![Complete system workflow](docs/workflow-diagrams/complete_system_workflow.png)
+
+![Customer and admin workflow](docs/workflow-diagrams/combined_customer_admin_workflow.png)
+
+![Customer loan workflow](docs/workflow-diagrams/customer_loan_workflow.png)
+
+![KYC verification workflow](docs/workflow-diagrams/kyc_verification.png)
+
+![KYC, bank and agreement workflow](docs/workflow-diagrams/kyc_bank_agreement_workflow.png)
+
+![Admin disbursement workflow](docs/workflow-diagrams/admin_loan_disbursement_workflow.png)
+
+![Repayment workflow](docs/workflow-diagrams/repayment.png)
+
+![Monitoring workflow](docs/workflow-diagrams/monitoring.png)
+
+![Ticket workflow](docs/workflow-diagrams/ticket_system.png)
+
+The earlier operational material is consolidated into this README. It covers local startup, customer and admin workflows, document and collateral handling, agreement signing, report generation, database operations, private compute workers, cloud deployment, scaling, rollback and production limitations.
