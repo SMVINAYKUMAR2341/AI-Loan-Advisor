@@ -21,8 +21,8 @@ _URL_CREDENTIALS = re.compile(r"(://[^:/@\s]+:)[^@\s]+@")
 
 async def check_chain(batch_size: int = BATCH_SIZE) -> ChainCheck:
     """Verify the whole chain; ``checked`` counts the events verified before any break."""
-    import database
-    import models
+    from app import database
+    from app import models
 
     table = models.AuditEvent.__table__
     checked = 0

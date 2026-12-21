@@ -1,0 +1,9 @@
+{
+  "account": "00000000-0000-0000-0000-000000000000",
+  "namespace": "loan-advisor",
+  "registry": "",
+  "storage_class": "",
+  "storage_size": "100Gi",
+  "min_api": 2,
+  "max_api": 6
+}

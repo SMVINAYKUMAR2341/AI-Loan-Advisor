@@ -1,0 +1,122 @@
+{{- range $role, $count := .Values.privateWorkers }}
+{{- $max := int (get ($.Values.privateWorkerMax | default dict) $role) }}
+{{- if and (gt $max 0) (or (eq (int $count) 0) (lt $max (int $count))) }}
+{{- fail (printf "privateWorkerMax.%s requires a positive privateWorkers minimum no greater than the maximum" $role) }}
+{{- end }}
+{{- $autoscale := gt $max (int $count) }}
+{{- if gt (int $count) 0 }}
+{{- $name := printf "%s-%s" $.Release.Name $role }}
+{{- if or (gt (len $name) 63) (not (regexMatch "^[a-z]" $name)) }}
+{{- fail "Use a release name starting with a letter and short enough for worker Service names (63 characters including suffix)" }}
+{{- end }}
+{{- $pdf := eq $role "pdf" }}
+{{- $port := ternary "8092" "8091" $pdf }}
+{{- $token := ternary "PDF_WORKER_TOKEN" "COMPUTE_SERVICE_TOKEN" $pdf }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+spec:
+  type: ClusterIP
+  ports: [{port: {{ $port }}, targetPort: {{ $port }}}]
+  selector: {app: {{ $name }}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+spec:
+  {{- if not $autoscale }}
+  replicas: {{ $count }}
+  {{- end }}
+  strategy:
+    rollingUpdate: {maxUnavailable: 0, maxSurge: 1}
+  selector:
+    matchLabels: {app: {{ $name }}}
+  template:
+    metadata:
+      labels: {app: {{ $name }}}
+      annotations:
+        rollout: {{ $.Values.rollout | quote }}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 90
+      topologySpreadConstraints:
+        {{- range $key := list "kubernetes.io/hostname" "topology.kubernetes.io/zone" }}
+        - maxSkew: 1
+          topologyKey: {{ $key }}
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels: {app: {{ $name }}}
+        {{- end }}
+      securityContext:
+        runAsUser: 10001
+        runAsGroup: 10001
+        runAsNonRoot: true
+        seccompProfile: {type: RuntimeDefault}
+      {{- with $.Values.imagePullSecret }}
+      imagePullSecrets: [{name: {{ . | quote }}}]
+      {{- end }}
+      containers:
+        - name: {{ $role }}
+          image: {{ $.Values.images.api | quote }}
+          command: ["python", "-m", "uvicorn", "{{ ternary "app.pdf_worker:app" "compute_worker:app" $pdf }}", "--host", "0.0.0.0", "--port", "{{ $port }}", "--no-access-log"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: {drop: ["ALL"]}
+          env:
+            - name: {{ $token }}
+              valueFrom:
+                secretKeyRef: {name: {{ $.Values.secretName | quote }}, key: {{ $token }}}
+            {{- if not $pdf }}
+            - {name: COMPUTE_ROLE, value: {{ $role | quote }}}
+            {{- end }}
+          startupProbe:
+            tcpSocket: {port: {{ $port }}}
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 60
+          livenessProbe:
+            tcpSocket: {port: {{ $port }}}
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 6
+          readinessProbe:
+            timeoutSeconds: 5
+            httpGet: {path: /health, port: {{ $port }}}
+            periodSeconds: 10
+          resources: {{- $.Values.resources.api | toYaml | nindent 12 }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata: {name: {{ $name }}}
+spec:
+  {{- if eq (int $count) 1 }}
+  minAvailable: 1
+  {{- else }}
+  maxUnavailable: 1
+  {{- end }}
+  selector:
+    matchLabels: {app: {{ $name }}}
+{{- if $autoscale }}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata: {name: {{ $name }}}
+spec:
+  scaleTargetRef: {apiVersion: apps/v1, kind: Deployment, name: {{ $name }}}
+  minReplicas: {{ $count }}
+  maxReplicas: {{ $max }}
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 300
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target: {type: Utilization, averageUtilization: {{ $.Values.targetCPU }}}
+{{- end }}
+{{- end }}
+{{- end }}

@@ -1,0 +1,26 @@
+images:
+  api: registry.invalid/team/loan-api:release-1
+  customer: registry.invalid/team/loan-customer:release-1
+  admin: registry.invalid/team/loan-admin:release-1
+# For private registries use node identity or an existing namespace pull secret.
+imagePullSecret: ""
+# Positive counts route the API to the corresponding in-cluster Service.
+# Set COMPUTE_SERVICE_TOKEN (prediction/OCR), PDF_WORKER_TOKEN (32+ characters)
+# and SMTP settings (reminders) in the runtime Secret before enabling them.
+privateWorkers: {prediction: 0, ocr: 0, pdf: 0}
+reminderWorkers: 0
+minWeb: 2
+maxWeb: 4
+# Enable only after configuring the controller, HTTPS and access limits.
+ingress:
+  enabled: false
+  className: ""
+  tlsSecret: ""
+  customerHost: ""
+  adminHost: ""
+
+# Per role, 0 or equal to privateWorkers keeps fixed replicas. A larger
+# maximum requires a positive minimum and the Kubernetes CPU metrics API.
+# Example for HA OCR: privateWorkers.ocr=2 and privateWorkerMax.ocr=6.
+# A singleton budget blocks voluntary eviction until another pod is ready.
+privateWorkerMax: {prediction: 0, ocr: 0, pdf: 0}

@@ -299,9 +299,15 @@ def require_status(current: Optional[str], allowed: Sequence[str], *, action: st
 # ---------------------------------------------------------------------------
 
 def _models():
-    import models  # noqa: PLC0415 - models imports this module (STATES)
+    from app import models  # noqa: PLC0415 - models imports this module (STATES)
 
     return models
+
+
+def joint_requested(features) -> bool:
+    """New explicit requests and legacy co-income both require verification."""
+    features = features or {}
+    return bool(features.get("joint_requested") or features.get("coapplicant_income"))
 
 
 def tracking_ref(application_id) -> str:
@@ -659,6 +665,29 @@ def _iso(value: Optional[datetime]) -> Optional[str]:
     return value.isoformat() if value is not None else None
 
 
+CUSTOMER_MESSAGES = {
+    SUBMITTED: "Your application has been received.",
+    PENDING_REVIEW: "Your application is being reviewed. We will let you know if more information is needed.",
+    DOCUMENTS_REQUIRED: "Additional information has been requested. Check your notifications for the request.",
+    APPROVED: "Review your verification and agreement steps.",
+    REJECTED: "See your decision notice or contact support for the reasons and review options.",
+    KYC_PENDING: "Complete the outstanding verification steps.",
+}
+
+
+def customer_event_message(event) -> Optional[str]:
+    """Only document labels and branch instructions are public, never staff notes."""
+    if event.event_type == "DOCUMENTS_REQUESTED" and event.to_status == DOCUMENTS_REQUIRED:
+        payload = event.payload or {}
+        documents = payload.get("documents_requested")
+        if isinstance(documents, list) and documents and all(isinstance(d, str) for d in documents):
+            text = "Requested documents: " + ", ".join(documents) + "."
+            if payload.get("office_visit_required"):
+                text += " Bring the originals to the branch."
+            return text
+    return CUSTOMER_MESSAGES.get(event.to_status)
+
+
 def timeline_response(application, events: Iterable[Any], *, for_admin: bool) -> dict:
     """Body of the timeline endpoints. Customers do not see actor ids or event details."""
     items = []
@@ -668,7 +697,7 @@ def timeline_response(application, events: Iterable[Any], *, for_admin: bool) ->
             "from_status": event.from_status,
             "to_status": event.to_status,
             "actor_type": event.actor_type,
-            "reason": event.reason,
+            "reason": event.reason if for_admin else customer_event_message(event),
             "occurred_at": _iso(event.occurred_at),
         }
         if for_admin:

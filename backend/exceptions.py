@@ -1,9 +1,5 @@
-from fastapi import Request
-from fastapi.responses import JSONResponse
-from fastapi import HTTPException
+"""Compatibility alias for app.core.exceptions."""
+import sys
+from app.core import exceptions as _module
 
-async def http_exception_handler(request: Request, exc: HTTPException):
-    return JSONResponse(
-        status_code=exc.status_code,
-        content={"detail": exc.detail, "error_code": getattr(exc, "error_code", "GENERIC_ERROR")},
-    )
+sys.modules[__name__] = _module

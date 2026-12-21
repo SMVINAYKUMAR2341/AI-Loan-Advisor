@@ -20,7 +20,7 @@ from typing import Any, Mapping
 
 from sqlalchemy import String, insert, select, text
 
-import models
+from app import models
 from app.core.audit_chain import (
     ACTOR_TYPES,
     AUDIT_CHAIN_LOCK_ID,

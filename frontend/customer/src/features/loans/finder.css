@@ -1,0 +1,33 @@
+.finder .filters {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));align-items:end;gap:16px}
+.finder .filters label {min-width:0;margin:0}
+.finder .filters select {text-overflow:ellipsis}
+.finder .ep-student {margin-top:16px;padding:16px 22px}
+.finder summary {font-weight:600;cursor:pointer}
+.finder details .filters {margin-top:18px}
+.finder h2 {margin:10px 0}
+.finder article {overflow-wrap:anywhere}
+.finder .ep-actions button[aria-pressed=true] {background:#14b8a624;border-color:#14b8a663;color:var(--accent)}
+.finder button:disabled {opacity:.5;cursor:not-allowed}
+.finder .compare {margin-top:24px;border-color:#14b8a666}
+.finder article small {font-size:12px;color:var(--muted)}
+.finder .ep-grid article {height:100%;display:flex;flex-direction:column}
+.finder .ep-grid dl {margin-top:auto}
+.finder .ep-grid strong {color:#5eead4;font-weight:500}
+.finder .ep-category,.finder .ep-category span {display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.finder .ep-category {justify-content:space-between;margin-bottom:8px}
+.finder .ep-category span {font-size:13px;color:var(--accent)}
+.finder .claim {border-top:1px solid var(--line);margin-top:16px;padding-top:16px}
+.finder .ep-actions {margin-top:16px}
+.finder .ep-grid .ep-actions>* {font-size:13px;padding:9px 12px}
+.finder .ep-grid .ep-actions a {background:transparent;border-color:transparent;color:#cbd5e1}
+.finder .ep-grid .ep-actions a:hover {color:var(--accent)}
+.finder .ep-tabs button:not([aria-pressed]) {margin-left:auto}
+.finder .jump-compare {position:sticky;top:82px;margin:0 0 0 auto;width:fit-content;background:#2dd4bf;color:#062824;border-radius:9px;font-weight:600;padding:10px 16px;z-index:2}
+@media(max-width:850px){.finder .filters{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:580px){
+  .finder .filters{grid-template-columns:1fr;gap:12px}
+  .finder .ep-tabs {gap:6px}
+  .finder .ep-tabs button {font-size:13px;padding:9px 7px}
+  .finder .ep-student {padding:14px}
+}
+@media print {.finder .compare {break-inside:auto}.finder .claim {break-inside:avoid}}

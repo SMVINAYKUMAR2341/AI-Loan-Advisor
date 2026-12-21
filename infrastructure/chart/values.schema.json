@@ -1,0 +1,101 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "required": ["privateWorkers", "reminderWorkers", "images", "secretName", "storageClaim", "minApi", "maxApi", "minWeb", "maxWeb", "targetCPU", "resources", "ingress"],
+  "definitions": {
+    "workers": { "type": "integer", "minimum": 0, "maximum": 2147483647 },
+    "replicas": { "type": "integer", "minimum": 1, "maximum": 2147483647 },
+    "name": {
+      "type": "string", "maxLength": 253,
+      "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
+    },
+    "image": {
+      "type": "string",
+      "pattern": "^[^\\s]+(:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}|@sha256:[0-9a-f]{64})$",
+      "not": { "pattern": ":latest$" }
+    },
+    "resources": {
+      "type": "object",
+      "required": ["requests"],
+      "properties": {
+        "requests": {
+          "type": "object",
+          "required": ["cpu"],
+          "properties": {
+            "cpu": {
+              "oneOf": [
+                { "type": "number", "exclusiveMinimum": 0 },
+                { "type": "string", "pattern": "^([0-9]+(\\.[0-9]+)?|\\.[0-9]+)m?$", "not": { "pattern": "^[0.]+m?$" } }
+              ]
+            }
+          }
+        }
+      }
+    }
+  },
+  "properties": {
+    "reminderWorkers": { "$ref": "#/definitions/workers" },
+    "privateWorkerMax": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "prediction": { "$ref": "#/definitions/workers" },
+        "ocr": { "$ref": "#/definitions/workers" },
+        "pdf": { "$ref": "#/definitions/workers" }
+      }
+    },
+    "privateWorkers": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["prediction", "ocr", "pdf"],
+      "properties": {
+        "prediction": { "$ref": "#/definitions/workers" },
+        "ocr": { "$ref": "#/definitions/workers" },
+        "pdf": { "$ref": "#/definitions/workers" }
+      }
+    },
+    "minApi": { "$ref": "#/definitions/replicas" },
+    "maxApi": { "$ref": "#/definitions/replicas" },
+    "minWeb": { "$ref": "#/definitions/replicas" },
+    "maxWeb": { "$ref": "#/definitions/replicas" },
+    "targetCPU": { "type": "integer", "minimum": 1, "maximum": 100 },
+    "secretName": { "$ref": "#/definitions/name" },
+    "storageClaim": { "$ref": "#/definitions/name" },
+    "imagePullSecret": { "anyOf": [{ "const": "" }, { "$ref": "#/definitions/name" }] },
+    "images": {
+      "type": "object",
+      "required": ["api", "customer", "admin"],
+      "properties": {
+        "api": { "$ref": "#/definitions/image" },
+        "customer": { "$ref": "#/definitions/image" },
+        "admin": { "$ref": "#/definitions/image" }
+      }
+    },
+    "resources": {
+      "type": "object",
+      "required": ["api", "web"],
+      "properties": {
+        "api": { "$ref": "#/definitions/resources" },
+        "web": { "$ref": "#/definitions/resources" }
+      }
+    },
+    "ingress": {
+      "type": "object",
+      "required": ["enabled"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "annotations": { "type": "object", "additionalProperties": { "type": "string" } }
+      },
+      "if": { "properties": { "enabled": { "const": true } } },
+      "then": {
+        "required": ["className", "tlsSecret", "customerHost", "adminHost"],
+        "properties": {
+          "className": { "$ref": "#/definitions/name" },
+          "tlsSecret": { "$ref": "#/definitions/name" },
+          "customerHost": { "$ref": "#/definitions/name" },
+          "adminHost": { "$ref": "#/definitions/name" }
+        }
+      }
+    }
+  }
+}

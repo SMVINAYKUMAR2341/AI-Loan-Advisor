@@ -18,9 +18,10 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 
 from sqlalchemy import insert, text
+from sqlalchemy.schema import CreateSchema
 from sqlalchemy.ext.asyncio import AsyncConnection
 
-import models
+from app import models
 from app import lifecycle
 from app.disbursement import FAILED as DISBURSEMENT_FAILED, UTR_SEQUENCE
 from app.core.audit import append_audit_event
@@ -727,6 +728,8 @@ async def _add_loan_application_lifecycle_status(conn: AsyncConnection) -> None:
 
 # ML predictions are immutable (bugfix 2.2) and officer reviews append-only (2.4).
 APPEND_ONLY_PUBLIC_TRIGGERS = (
+    ("funding_events", "trg_funding_events_append_only", "BEFORE UPDATE OR DELETE", "ROW"),
+    ("funding_events", "trg_funding_events_no_truncate", "BEFORE TRUNCATE", "STATEMENT"),
     ("loan_predictions", "trg_loan_predictions_immutable", "BEFORE UPDATE OR DELETE", "ROW"),
     ("loan_predictions", "trg_loan_predictions_no_truncate", "BEFORE TRUNCATE", "STATEMENT"),
     ("officer_reviews", "trg_officer_reviews_append_only", "BEFORE UPDATE OR DELETE", "ROW"),
@@ -735,7 +738,7 @@ APPEND_ONLY_PUBLIC_TRIGGERS = (
 
 
 async def _make_predictions_and_reviews_append_only(conn: AsyncConnection) -> None:
-    """Triggers that reject changes to loan_predictions and officer_reviews rows."""
+    """Triggers that reject changes to funding, prediction and review history."""
     for table, name, timing, level in APPEND_ONLY_PUBLIC_TRIGGERS:
         if not await _relation_exists(conn, table):
             continue
@@ -849,6 +852,119 @@ async def _add_disbursement_safeguards(conn: AsyncConnection) -> None:
         logger.info("Created sequence %s", UTR_SEQUENCE)
 
 
+async def _add_bank_account_encryption_columns(conn: AsyncConnection) -> None:
+    """Add verification_ref and requires_reentry to bank_account_details; flag legacy SHA-256 hashes."""
+    await conn.execute(text("""
+        ALTER TABLE bank_account_details
+            ADD COLUMN IF NOT EXISTS verification_ref VARCHAR(100),
+            ADD COLUMN IF NOT EXISTS requires_reentry BOOLEAN DEFAULT FALSE
+    """))
+    await conn.execute(text("""
+        UPDATE bank_account_details
+        SET requires_reentry = TRUE,
+            is_verified = FALSE
+        WHERE account_number_encrypted ~ '^[0-9a-f]{64}$'
+          AND COALESCE(requires_reentry, FALSE) = FALSE
+    """))
+
+
+async def _create_docs_ocr_results(conn: AsyncConnection) -> None:
+    """Create docs.ocr_results JSONB table for local Tesseract OCR output."""
+    await conn.execute(text("CREATE SCHEMA IF NOT EXISTS docs"))
+    await conn.execute(text("""
+        CREATE TABLE IF NOT EXISTS docs.ocr_results (
+            id UUID PRIMARY KEY,
+            document_id UUID NOT NULL UNIQUE REFERENCES kyc_documents(id),
+            application_id UUID NOT NULL REFERENCES loan_applications(id),
+            engine VARCHAR(50) NOT NULL DEFAULT 'tesseract',
+            engine_version VARCHAR(100),
+            status VARCHAR(30) NOT NULL,
+            confidence DOUBLE PRECISION,
+            extracted_fields JSONB NOT NULL DEFAULT '{}'::jsonb,
+            masked_raw_text TEXT,
+            error_message TEXT,
+            created_at TIMESTAMPTZ DEFAULT NOW()
+        )
+    """))
+    await conn.execute(text(
+        "CREATE INDEX IF NOT EXISTS ix_docs_ocr_results_application_id ON docs.ocr_results (application_id)"
+    ))
+
+
+async def _create_agreement_artifacts(conn: AsyncConnection) -> None:
+    """Create agreement_artifacts table and immutability triggers for signed agreements."""
+    await conn.execute(text("""
+        CREATE TABLE IF NOT EXISTS agreement_artifacts (
+            id UUID PRIMARY KEY,
+            agreement_id UUID NOT NULL UNIQUE REFERENCES loan_agreements(id),
+            application_id UUID NOT NULL REFERENCES loan_applications(id),
+            signature_png BYTEA,
+            pdf_bytes BYTEA NOT NULL,
+            pdf_sha256 VARCHAR(64) NOT NULL,
+            created_at TIMESTAMPTZ DEFAULT NOW()
+        )
+    """))
+    await conn.execute(text(
+        "CREATE INDEX IF NOT EXISTS ix_agreement_artifacts_application_id ON agreement_artifacts (application_id)"
+    ))
+    await conn.execute(text("""
+        CREATE OR REPLACE FUNCTION reject_agreement_artifact_mutation()
+        RETURNS TRIGGER AS $$
+        BEGIN
+            RAISE EXCEPTION 'agreement_artifacts rows are immutable once written';
+        END;
+        $$ LANGUAGE plpgsql;
+    """))
+    await conn.execute(text("""
+        DO $$
+        BEGIN
+            IF NOT EXISTS (
+                SELECT 1 FROM pg_trigger WHERE tgname = 'trg_agreement_artifacts_immutable'
+            ) THEN
+                CREATE TRIGGER trg_agreement_artifacts_immutable
+                BEFORE UPDATE OR DELETE ON agreement_artifacts
+                FOR EACH ROW EXECUTE FUNCTION reject_agreement_artifact_mutation();
+            END IF;
+        END $$;
+    """))
+    await conn.execute(text("""
+        DO $$
+        BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'trg_instruments_immutable') THEN
+                CREATE TRIGGER trg_instruments_immutable BEFORE UPDATE OR DELETE ON instrument_artifacts
+                FOR EACH ROW EXECUTE FUNCTION reject_agreement_artifact_mutation();
+            END IF;
+            IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'trg_counter_immutable') THEN
+                CREATE TRIGGER trg_counter_immutable BEFORE UPDATE OR DELETE ON countersigned_agreements
+                FOR EACH ROW EXECUTE FUNCTION reject_agreement_artifact_mutation();
+            END IF;
+        END $$;
+    """))
+    await conn.execute(text("""
+        CREATE OR REPLACE FUNCTION reject_signed_agreement_mutation()
+        RETURNS TRIGGER AS $$
+        BEGIN
+            IF OLD.status = 'SIGNED' THEN
+                RAISE EXCEPTION 'Signed loan_agreements row % cannot be modified', OLD.id;
+            END IF;
+            RETURN NEW;
+        END;
+        $$ LANGUAGE plpgsql;
+    """))
+    await conn.execute(text("""
+        DO $$
+        BEGIN
+            IF NOT EXISTS (
+                SELECT 1 FROM pg_trigger WHERE tgname = 'trg_loan_agreements_signed_immutable'
+            ) THEN
+                CREATE TRIGGER trg_loan_agreements_signed_immutable
+                BEFORE UPDATE ON loan_agreements
+                FOR EACH ROW EXECUTE FUNCTION reject_signed_agreement_mutation();
+            END IF;
+        END $$;
+    """))
+
+
 # Applied in order. Append new patches at the end.
 PATCHES = (
     _add_loan_application_idempotency,
@@ -860,6 +976,9 @@ PATCHES = (
     _make_predictions_and_reviews_append_only,
     _create_report_qr_tokens,
     _add_disbursement_safeguards,
+    _add_bank_account_encryption_columns,
+    _create_docs_ocr_results,
+    _create_agreement_artifacts,
 )
 
 
@@ -869,3 +988,36 @@ async def apply_schema_patches(conn: AsyncConnection) -> None:
     await conn.execute(text("SELECT pg_advisory_xact_lock(hashtext('app.core.schema_patches'))"))
     for patch in PATCHES:
         await patch(conn)
+
+
+async def initialize_database_schema(conn: AsyncConnection) -> None:
+    """Create namespaces before ORM tables, then apply migrations in one transaction."""
+    from app.database import officer_review_schema
+    from app.services import mail_queue  # noqa: F401
+
+    # Serialize the initial table creation too, not only the later patches.
+    await conn.execute(text("SELECT pg_advisory_xact_lock(hashtext('app.core.schema_patches'))"))
+    for schema in sorted({table.schema for table in models.Base.metadata.tables.values() if table.schema}):
+        await conn.execute(CreateSchema(schema, if_not_exists=True))
+    await conn.run_sync(models.Base.metadata.create_all)
+    await officer_review_schema.migrate_officer_review_foreign_key(conn)
+    await apply_schema_patches(conn)
+    from pathlib import Path
+    ddl = Path(__file__).resolve().parents[3] / "database/migrations/repayment_receipts.sql"
+    await conn.execute(text(ddl.read_text(encoding="utf-8")))
+    # A receipt represents a committed settlement. Corrections require a new record.
+    if not await conn.scalar(text("""
+        SELECT EXISTS (SELECT FROM pg_trigger WHERE tgrelid='public.repayment_receipts'::regclass
+                       AND tgname='protect_receipts')
+    """)):
+        await conn.execute(text("""
+            CREATE OR REPLACE FUNCTION public.reject_receipt_change() RETURNS trigger
+            LANGUAGE plpgsql AS $$ BEGIN
+                RAISE EXCEPTION 'Settlement receipts are append-only' USING ERRCODE='55000';
+            END; $$
+        """))
+        await conn.execute(text("""
+            CREATE TRIGGER protect_receipts BEFORE UPDATE OR DELETE OR TRUNCATE
+            ON public.repayment_receipts FOR EACH STATEMENT
+            EXECUTE FUNCTION public.reject_receipt_change()
+        """))

@@ -1,0 +1,40 @@
+{{- if gt (int .Values.reminderWorkers) 0 }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-reminders
+spec:
+  replicas: {{ .Values.reminderWorkers }}
+  selector:
+    matchLabels: {app: {{ .Release.Name }}-reminders}
+  template:
+    metadata:
+      labels: {app: {{ .Release.Name }}-reminders}
+      annotations:
+        rollout: {{ .Values.rollout | quote }}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsUser: 10001
+        runAsGroup: 10001
+        runAsNonRoot: true
+        seccompProfile: { type: RuntimeDefault }
+      {{- with .Values.imagePullSecret }}
+      imagePullSecrets: [{ name: {{ . | quote }} }]
+      {{- end }}
+      containers:
+        - name: reminders
+          image: {{ .Values.images.api | quote }}
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-m", "app.services.reminder_worker"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: {drop: ["ALL"]}
+          envFrom:
+            - secretRef: {name: {{ .Values.secretName | quote }}}
+          env:
+            - {name: ENVIRONMENT, value: production}
+          resources: {{- .Values.resources.api | toYaml | nindent 12 }}
+
+{{- end }}

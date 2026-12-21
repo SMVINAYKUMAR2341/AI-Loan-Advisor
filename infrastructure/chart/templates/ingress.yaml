@@ -1,0 +1,26 @@
+{{- if .Values.ingress.enabled }}
+{{- $i := .Values.ingress }}
+{{- if eq $i.adminHost $i.customerHost }}{{ fail "Use separate portal hostnames" }}{{ end }}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: portals
+  {{- with $i.annotations }}
+  annotations: {{ toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  ingressClassName: {{ required "Provide the ingress class" $i.className | quote }}
+  tls:
+    - secretName: {{ required "Provide the TLS secret" $i.tlsSecret | quote }}
+      hosts: [{{ required "Customer hostname required" $i.customerHost | quote }}, {{ required "Admin hostname required" $i.adminHost | quote }}]
+  rules:
+    {{- range $name := list "customer" "admin" }}
+    - host: {{ index $i (printf "%sHost" $name) | quote }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service: { name: {{ $name }}, port: { number: 8080 } }
+    {{- end }}
+{{- end }}

@@ -1,0 +1,16 @@
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: {{ .Release.Name }}
+provisioner: efs.csi.aws.com
+parameters:
+  provisioningMode: efs-ap
+  fileSystemId: {{ required "fileSystemId is required" .Values.fileSystemId | quote }}
+  directoryPerms: "770"
+  uid: "10001"
+  gid: "10001"
+  basePath: /loan
+mountOptions:
+  - tls
+reclaimPolicy: Retain
+volumeBindingMode: Immediate
