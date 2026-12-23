@@ -18,7 +18,7 @@ load_dotenv()
 # Get raw connection string
 DATABASE_URL = os.getenv("DATABASE_URL")
 if not DATABASE_URL:
-    DATABASE_URL = "postgresql+asyncpg://neondb_owner:REMOVED_NEON_CREDENTIAL@ep-ancient-smoke-a1z5yh5g-pooler.ap-southeast-1.aws.neon.tech/neondb?sslmode=require"
+    raise SystemExit("Set DATABASE_URL before running this script.")
 
 # Remove asyncpg+ prefix and convert sslmode to ssl
 conn_string = DATABASE_URL.replace("postgresql+asyncpg://", "postgresql://").replace("?sslmode=require", "?ssl=require")
