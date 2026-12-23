@@ -6,7 +6,8 @@ from datetime import timezone
 from cryptography.hazmat.primitives.twofactor import InvalidToken
 from cryptography.hazmat.primitives.twofactor.totp import TOTP
 from cryptography.hazmat.primitives.hashes import SHA1
-from jose import jwt, JWTError
+import jwt
+from jwt import InvalidTokenError as JWTError
 from sqlalchemy import update
 
 from sqlalchemy.exc import IntegrityError
@@ -393,7 +394,7 @@ async def reset_password(body: schemas.ResetPassword, request: Request, db=Depen
     auth.limit_attempts(request, "reset-" + body.token[-32:])
     try:
         claims = jwt.decode(body.token, auth.SECRET_KEY, algorithms=[auth.ALGORITHM],
-                            options={"require_exp": True})
+                            options={"require": ["exp"]})
         if claims["type"] != "reset" or type(claims["staff"]) is not bool:
             raise ValueError
         uid = uuid.UUID(claims["uid"])

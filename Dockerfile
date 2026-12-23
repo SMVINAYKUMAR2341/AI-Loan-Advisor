@@ -1,6 +1,7 @@
 # syntax=docker/dockerfile:1
 FROM python:3.13-slim-bookworm AS dependencies
 WORKDIR /build
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential libjpeg62-turbo-dev zlib1g-dev libfreetype6-dev libwebp-dev libtiff-dev libopenjp2-7-dev liblcms2-dev && rm -rf /var/lib/apt/lists/*
 COPY backend/requirements.txt .
 RUN python -m venv /opt/venv && \
     /opt/venv/bin/pip install --no-cache-dir -r requirements.txt && \
@@ -12,7 +13,7 @@ ENV PATH="/opt/venv/bin:$PATH" PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 \
     OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 \
     PORT=8080 WEB_CONCURRENCY=1 KEEP_ALIVE_TIMEOUT=75
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        ca-certificates libgomp1 tesseract-ocr tesseract-ocr-eng && \
+        ca-certificates libgomp1 tesseract-ocr tesseract-ocr-eng libjpeg62-turbo libfreetype6 libwebp7 libwebpmux3 libwebpdemux2 libtiff6 libopenjp2-7 liblcms2-2 && \
     rm -rf /var/lib/apt/lists/* && \
     groupadd --gid 10001 loan && useradd --uid 10001 --gid 10001 --no-create-home --home-dir /tmp loan && \
     install -d -m 0770 -o 10001 -g 10001 /app/storage

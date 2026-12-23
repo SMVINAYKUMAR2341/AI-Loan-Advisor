@@ -232,6 +232,8 @@ Before upgrading, check the runtime keys on a restored database, validate the Te
 Open My Loans, select an application and choose Preview report or Download Report. Officers can use the same controls on the loan detail page. The shorter budget estimate and the agreement remain separate.
 
 ### Run locally
+The backend pins a checksum-verified [Pillow security fix](https://github.com/python-pillow/Pillow/commit/f1d7ae17507a9131ee5f7599dd045a6ef4d40e08) from upstream source. The Dockerfile installs the build dependencies. For native installation, install a C compiler, Python development headers and JPEG and zlib development libraries first. On Windows use Visual Studio C++ Build Tools and follow [Pillow's build instructions](https://pillow.readthedocs.io/en/stable/installation/building-from-source.html).
+
 Use the existing configured development database, secrets and ML artifacts. From the inner project directory, in separate PowerShell terminals run
 
     python -m pip install -r backend/requirements.txt
