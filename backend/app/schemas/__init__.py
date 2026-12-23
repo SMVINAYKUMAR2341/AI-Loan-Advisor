@@ -1,6 +1,6 @@
 from app.services.affordability import LoanPurpose
 from app.services.security_policy import Intake
-from pydantic import model_validator
+from pydantic import model_validator, field_serializer
 from pydantic import BaseModel, EmailStr, Field
 from typing import Optional, List, Dict, Any
 from datetime import datetime, date
@@ -16,8 +16,8 @@ class UserCreate(BaseModel):
     # Account Credentials (Step 1)
     mobile_number: str = Field(..., min_length=10, max_length=15, description="Mobile number")
     email: Optional[EmailStr] = None
-    password: str = Field(..., min_length=8)
-    pin: Optional[str] = Field(None, min_length=6, max_length=6)
+    password: str = Field(..., min_length=8, repr=False)
+    pin: Optional[str] = Field(None, pattern=r"^[0-9]{6}$", repr=False)
     security_hint: Optional[str] = Field(None, max_length=50)
     role: str = "customer"  # customer or bank_officer
     
@@ -59,31 +59,43 @@ class UserCreate(BaseModel):
 
 class UserLogin(BaseModel):
     mobile_number: str
-    password: str
+    password: str = Field(repr=False)
     customer_id: Optional[str] = None
     email: Optional[str] = None
-    pin: Optional[str] = None
+    pin: Optional[str] = Field(None, repr=False)
 
 
 class AdminLogin(BaseModel):
     """Admin login credentials - Uses separate admin_users table"""
     admin_id: str
     email: str
-    password: str
-    pin: str
+    password: str = Field(repr=False)
+    pin: str = Field(repr=False)
+    otp: Optional[str] = Field(None, pattern=r"^[0-9]{6}$", repr=False)
 
+
+class ResetPassword(BaseModel):
+    token: str = Field(max_length=2048, repr=False)
+    new_password: str = Field(min_length=8, repr=False)
+
+
+
+class AdminProfileUpdate(BaseModel, extra="forbid"):
+    first_name: Optional[str] = Field(None, min_length=1, max_length=100)
+    last_name: Optional[str] = Field(None, min_length=1, max_length=100)
+    email: Optional[EmailStr] = None
 
 
 class PasswordChange(BaseModel):
     """Request to change password"""
-    current_password: str
-    new_password: str
+    current_password: str = Field(repr=False)
+    new_password: str = Field(min_length=8, repr=False)
 
 
 class PinChange(BaseModel):
     """Request to change PIN"""
-    current_pin: str
-    new_pin: str
+    current_pin: str = Field(repr=False)
+    new_pin: str = Field(pattern=r"^[0-9]{6}$", repr=False)
 
 
 class UserResponse(BaseModel):
@@ -108,6 +120,13 @@ class UserResponse(BaseModel):
     pincode: Optional[str] = None
     # KYC
     pan_number: Optional[str] = None
+    @staticmethod
+    def _masked_pan(value):
+        return ("******" + value[-4:]) if value and len(value) > 4 else None
+
+    @__import__("pydantic").field_serializer("pan_number")
+    def serialize_pan(self, value):
+        return ("******" + value[-4:]) if value and len(value) > 4 else None
     kyc_verified: bool = False
     kyc_skipped: bool = False
     # Account status
@@ -433,8 +452,8 @@ class EligibilityResponse(BaseModel):
 
 class PasswordChangeRequest(BaseModel):
     """Change password"""
-    current_password: str
-    new_password: str = Field(..., min_length=8)
+    current_password: str = Field(repr=False)
+    new_password: str = Field(..., min_length=8, repr=False)
 
 
 class ProfileUpdateRequest(BaseModel):

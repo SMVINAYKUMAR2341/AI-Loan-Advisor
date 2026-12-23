@@ -9,7 +9,9 @@ from app.core.idempotency import request_fingerprint
 from app.services.audit import log_audit
 from app.services.inference import _analyze_loan
 from app.services.inference import run_prediction_with_backpressure
-from fastapi import APIRouter
+from fastapi import APIRouter, Query
+from sqlalchemy import exists, tuple_
+from typing import Annotated
 from fastapi import Body
 from fastapi import Depends
 from fastapi import HTTPException
@@ -398,7 +400,7 @@ async def submit_loan_application(
             credit_score_band=result['credit_score']['display'],
             credit_rating=result['credit_score']['rating'],
             shap_summary=result['explanations'],
-            model_version=result.get("model_version", "xgboost_v1.0")
+            model_version=result.get('model_version') or 'unknown'
         )
         db.add(db_prediction)
         intake = application.intake or Intake(role="co-applicant" if application.joint_requested else "individual")
@@ -440,6 +442,10 @@ async def submit_loan_application(
                 "approval_probability": result['approval_probability'],
                 "ml_probability": db_prediction.ml_probability,
                 "model_version": db_prediction.model_version,
+                "inference": {key: value for key, value in (result.get("inference_metadata") or {}).items()
+                              if key in {"artifact_id", "feature_schema_version", "predicted_at",
+                                         "inference_ms", "decision_source", "fallback_reason",
+                                         "explanation_method", "explanation_count", "model_name"}},
             },
             audit_action=models.AuditAction.AI_DECISION_GENERATED,
         )
@@ -498,116 +504,80 @@ async def submit_loan_application(
         )
 
 
+async def _application_page(db, customer, limit, offset, cursor, officer_id=None):
+    app = models.LoanApplication
+    prediction = models.LoanPrediction
+    user = models.User
+    # application_id is unique on predictions. Reviews are append-only and
+    # may have multiple rows, so only check existence to avoid multiplying rows.
+    reviewed = exists().where(models.OfficerReview.application_id == app.id)
+    query = select(
+        app.id, app.user_id, app.loan_amount, app.loan_purpose, app.lifecycle_status,
+        app.created_at, prediction.approval_probability, reviewed.label("reviewed"),
+    ).outerjoin(prediction, prediction.application_id == app.id)
+    if customer is None:
+        from app.services.review_scope import visible_case
+        query = query.where(visible_case(officer_id))
+        query = query.add_columns(user.first_name, user.last_name, user.customer_id).outerjoin(
+            user, user.id == app.user_id
+        )
+    else:
+        query = query.where(app.user_id == customer.id)
+
+    if cursor is not None:
+        if offset:
+            raise HTTPException(422, "Use either cursor or offset")
+        anchor = app.__table__.alias("anchor")
+        boundary = select(anchor.c.created_at, anchor.c.id).where(anchor.c.id == cursor)
+        if customer is not None:
+            boundary = boundary.where(anchor.c.user_id == customer.id)
+        query = query.where(tuple_(app.created_at, app.id) < boundary.scalar_subquery())
+
+    query = query.order_by(app.created_at.desc(), app.id.desc()).limit(limit).offset(offset)
+    rows = await db.execute(query)
+    response = []
+    for row in rows:
+        owner = customer if customer is not None else row
+        name = f"{owner.first_name or ''} {owner.last_name or ''}".strip()
+        response.append(schemas.ApplicationListItem(
+            id=row.id, user_id=row.user_id,
+            customer_name=(name or None) if customer is not None else name,
+            customer_id=owner.customer_id, loan_amount=row.loan_amount,
+            loan_purpose=row.loan_purpose,
+            decision=lifecycle.decision_for(row.lifecycle_status, "PENDING"),
+            lifecycle_status=row.lifecycle_status,
+            approval_probability=row.approval_probability or 0,
+            created_at=row.created_at, reviewed=row.reviewed,
+        ))
+    return response
+
+
 @router.get("/my-applications", response_model=List[schemas.ApplicationListItem])
 async def get_my_applications(
     current_user: Optional[models.User] = Depends(auth.get_optional_user),
-    db: AsyncSession = Depends(database.get_db)
+    db: AsyncSession = Depends(database.get_db),
+    limit: Annotated[int, Query(ge=1, le=100)] = 100,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    cursor: Optional[UUID] = None,
 ):
-    """
-    Get all loan applications for the current customer.
-    Returns empty list if not logged in.
-    """
+    """Customer applications, newest first. Pass the last id as cursor to continue."""
     if current_user is None:
-        return []  # Return empty if not logged in
-
+        return []
     if current_user.role != "customer":
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Only customers can view their applications"
-        )
-
-    query = select(models.LoanApplication).where(
-        models.LoanApplication.user_id == current_user.id
-    ).order_by(models.LoanApplication.created_at.desc())
-
-    result = await db.execute(query)
-    applications = result.scalars().all()
-
-    response = []
-    for app in applications:
-        # Get prediction for this application
-        pred_query = select(models.LoanPrediction).where(
-            models.LoanPrediction.application_id == app.id
-        )
-        pred_result = await db.execute(pred_query)
-        prediction = pred_result.scalars().first()
-
-        # Check if reviewed
-        review_query = select(models.OfficerReview).where(
-            models.OfficerReview.application_id == app.id
-        )
-        review_result = await db.execute(review_query)
-        review = review_result.scalars().first()
-
-        response.append(schemas.ApplicationListItem(
-            id=app.id,
-            user_id=app.user_id,
-            customer_name=f"{current_user.first_name or ''} {current_user.last_name or ''}".strip() or None,
-            customer_id=current_user.customer_id,
-            loan_amount=app.loan_amount,
-            loan_purpose=app.loan_purpose,
-            decision=lifecycle.decision_for(app.lifecycle_status, "PENDING"),
-            lifecycle_status=app.lifecycle_status,
-            approval_probability=prediction.approval_probability if prediction else 0,
-            created_at=app.created_at,
-            reviewed=review is not None
-        ))
-
-    return response
+        raise HTTPException(403, "Only customers can view their applications")
+    return await _application_page(db, current_user, limit, offset, cursor)
 
 
 @router.get("/applications", response_model=List[schemas.ApplicationListItem])
 async def get_all_applications(
     current_admin: models.AdminUser = Depends(auth.get_current_admin),
-    db: AsyncSession = Depends(database.get_db)
+    db: AsyncSession = Depends(database.get_db),
+    limit: Annotated[int, Query(ge=1, le=100)] = 100,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    cursor: Optional[UUID] = None,
 ):
-    """
-    Get all loan applications (for bank officers).
-    Role: admin token from /admin/login only
-    """
-    query = select(models.LoanApplication).order_by(
-        models.LoanApplication.created_at.desc()
-    )
-
-    result = await db.execute(query)
-    applications = result.scalars().all()
-
-    response = []
-    for app in applications:
-        # Get user info
-        user_query = select(models.User).where(models.User.id == app.user_id)
-        user_result = await db.execute(user_query)
-        user = user_result.scalars().first()
-
-        # Get prediction
-        pred_query = select(models.LoanPrediction).where(
-            models.LoanPrediction.application_id == app.id
-        )
-        pred_result = await db.execute(pred_query)
-        prediction = pred_result.scalars().first()
-
-        # Check if reviewed
-        review_query = select(models.OfficerReview).where(
-            models.OfficerReview.application_id == app.id
-        )
-        review_result = await db.execute(review_query)
-        review = review_result.scalars().first()
-
-        response.append(schemas.ApplicationListItem(
-            id=app.id,
-            user_id=app.user_id,
-            customer_name=f"{user.first_name or ''} {user.last_name or ''}".strip() if user else None,
-            customer_id=user.customer_id if user else None,
-            loan_amount=app.loan_amount,
-            loan_purpose=app.loan_purpose,
-            decision=lifecycle.decision_for(app.lifecycle_status, "PENDING"),
-            lifecycle_status=app.lifecycle_status,
-            approval_probability=prediction.approval_probability if prediction else 0,
-            created_at=app.created_at,
-            reviewed=review is not None
-        ))
-
-    return response
+    """Officer applications, newest first. Pass the last id as cursor to continue."""
+    return await _application_page(db, None, limit, offset, cursor, current_admin.id)
 
 
 @router.get("/application/{application_id}", response_model=schemas.ApplicationDetailResponse)

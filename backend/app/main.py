@@ -94,6 +94,9 @@ class RequestErrorBoundary:
 
 app = FastAPI(title="Loan Advisor API", version="1.0.0", lifespan=lifespan)
 app.add_middleware(RequestErrorBoundary)
+if os.getenv("LOAN_SMALL_INSTANCE") == "1":
+    from app.services.capacity import AgreementDownloads
+    app.add_middleware(AgreementDownloads)
 
 
 app.add_middleware(
@@ -137,10 +140,15 @@ async def startup():
     if not os.getenv("PREDICTION_SERVICE_URL"):
         from app.ml.loan_advisor import get_advisor
         await asyncio.to_thread(get_advisor)
-    # Initialise DB (in production, use Alembic for migrations)
-    async with database.engine.begin() as conn:
-        await initialize_database_schema(conn)
-        await seed_catalog(conn, preview=settings.environment in ("test", "development"))
+    # Existing installations retain bootstrap. Managed releases migrate once before rollout.
+    if settings.schema_managed_externally:
+        from sqlalchemy import text
+        async with database.engine.connect() as conn:
+            await conn.execute(text("SELECT id FROM loan_applications LIMIT 0"))
+    else:
+        async with database.engine.begin() as conn:
+            await initialize_database_schema(conn)
+            await seed_catalog(conn, preview=settings.environment in ("test", "development"))
 
     # Optional, environment-driven, idempotent admin seeding. No credentials
     # are created unless all DEFAULT_ADMIN_* variables are explicitly set.

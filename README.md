@@ -1,5 +1,29 @@
 # AI Loan Advisor
 
+Use this README for local startup, AWS, Google Cloud and Azure deployment, scaling and recovery. Keep operating instructions here when making future changes.
+
+## Small Render instance with Neon PostgreSQL
+
+Set `LOAN_SMALL_INSTANCE=1` and `WEB_CONCURRENCY=1` on the API service.
+Set `DATABASE_URL` privately using the Neon pooled endpoint with TLS and
+the application's asyncpg configuration. Keep signing and encryption keys
+stable across restarts. Keep private uploads in persistent storage outside
+the service filesystem. Compose defaults to its own PostgreSQL container.
+
+This optional profile admits one active prediction and 99 waiting per process
+with a 60-second queue timeout. Customer and officer agreement downloads
+share two active requests and 98 waiting with a 150-second queue timeout.
+The local 30-page renderer serializes PDF generation. Signing and
+countersigning retain their original transaction and authorization checks.
+Overflow and queue expiry return HTTP 503 with Retry-After. Requests waiting
+in memory are lost on restart. These bounds do not guarantee throughput.
+
+For a managed PostgreSQL deployment, configure a private direct connection for `python backend/scripts/migrate.py` and a separate pooled connection for API traffic. Set `DB_USE_PGBOUNCER=true` on pooled connections and `SCHEMA_MANAGED_EXTERNALLY=true` only after migrations succeed. Use TLS. Store JWT and field encryption keys in a secret manager. Preserve all previous field keys needed to read existing records.
+
+Production staff login requires a Base32 authenticator secret named `ADMIN_TOTP_<STAFF_UUID_HEX_UPPERCASE>` for each staff member. Provision secrets privately. Keep role assignments separate for loan review, finance, support, audit and staff management. New KYC files use encrypted storage. For S3 use a private versioned bucket, configure `LOAN_STORAGE_BACKEND=s3`, `LOAN_S3_BUCKET` and `LOAN_S3_KMS_KEY_ID`. Set `LOAN_CLAMDSCAN` to a supported scanner executable to enable upload scanning.
+
+Before accepting live borrower data, verify staff access to individual cases, residency, retention, backup recovery and regulatory obligations with the lender. Measure actual latency and memory on the intended host. Older builds may be unable to read Argon2id credentials and encrypted documents. Roll back using a compatible release and reconcile financial writes before restoring service.
+
 Customers apply, submit documents, invite participants, sign agreements and track payments. Officers review applications, record custody, countersign and manage loan closure. A FastAPI service and PostgreSQL connect both portals.
 
 [Local setup](#start-locally) | [Application workflow](#application-workflow) | [Architecture](#runtime-architecture) | [Cloud deployment](#cloud-deployment) | [Scaling](#scaling-and-rollback) | [Database](#database-operations) | [Testing](#verification)
@@ -180,13 +204,12 @@ For 10 billion registered accounts, 5% active daily and 20 requests per active a
 
 ## Verification
 
-Run the following from a development checkout. Validation code and private configuration are excluded from the release ZIP. Provider simulations substitute cloud CLIs and do not measure real cloud performance.
+Run these provider checks from the repository root before provisioning. Private configuration is excluded from the release ZIP.
 
 ~~~sh
 python scripts/cloud.py aws check
 python scripts/cloud.py gcp check
 python scripts/cloud.py azure check
-python -m pytest -q validation/test_p4_deploy.py validation/test_phase4_cloud_orchestration.py validation/test_deploy_revision_guard.py
 ~~~
 
 ## Release checklist
@@ -202,7 +225,7 @@ Before upgrading, check the runtime keys on a restored database, validate the Te
 - `/livez` checks the process. `/readyz` returns 503 when PostgreSQL is unavailable. A readiness failure takes an API replica out of normal service. Inspect logs, pool pressure, disk space, mount access and dependent services before retrying.
 - Unexpected faults produce a safe message and an HTTP error status. Check transaction status before resubmitting a financial action. Avoid automatic retries of ambiguous writes.
 - Monitor request errors, latency, OCR and prediction waits, database locks, replication lag, failed mail, storage growth, memory pressure and pending pods. Configure alerts and test rollback in staging.
-- Use `python tools/preview_agreement.py` to generate a synthetic agreement for visual inspection. Keep customer PDFs, environment files, state and database exports outside source control.
+- Keep customer PDFs, environment files, state and database exports outside source control.
 
 ## Assessment report
 
@@ -221,14 +244,6 @@ Use the existing configured development database, secrets and ML artifacts. From
     Set-Location frontend/admin
     npm.cmd ci
     npm.cmd run dev
-
-### Validation
-From the repository root, with the backend dependencies installed, use synthetic records to inspect both PDF types.
-
-    python tools/report_qa.py
-    python tools/preview_agreement.py
-
-The assessment QA command regenerates the synthetic PDF, PNG exports and timing data. The agreement tool creates a 30-page synthetic signed example with collateral and spouse evidence. Check the Attachments menu in the preview. Never upload these examples as real evidence.
 
 ### Data and access
 
@@ -304,28 +319,14 @@ Verify recovered content and authorization in both portals. Preserve the previou
 
 ### Acceptance checks
 
-Use an isolated migrated PostgreSQL database, synthetic customers and a clean browser profile. Run the validation suite from a development checkout with backend on PYTHONPATH. Set TEST_DATABASE_URL to an isolated loopback database ending in _test and TEST_PORTALS=1 after building both frontends. Run the browser test in its own process so earlier imports cannot reuse a different database. Validation sources are excluded from the runtime ZIP.
-
-```sh
-python -m pytest -q validation --ignore=validation/browser
-python validation/check_customer_home_cell_auth.py
-python validation/check_customer_auth_boundary_local.py
-python -m pytest -q validation/browser/test_database_workflow.py
-```
-
+Use an isolated database and synthetic records to check both portals, loan decisions, restricted document access, agreement signatures and payment reconciliation before rollout.
 Before regional expansion, exercise writer loss, replication lag, queue retries, object restore, agreement signing, duplicate settlement and recovery against the actual managed services. Record latency percentiles, throughput, error rates, recovery time and data loss. Do not derive production capacity from local checks.
 
 ### Container checks after a rollout
 
 Both web images run frontend/nginx-start.sh as the unprivileged web user. Docker's embedded DNS refreshes the API upstream every five seconds. Kubernetes resolves the stable api Service at process startup. Keep /tmp writable. Wait for the API readiness endpoint after a replacement. A single API replica can still cause a brief outage during restart.
 
-From a development checkout on a disposable Compose stack, enable the compute and pdf profiles and run the following in a POSIX shell.
-
-```sh
-docker compose exec -T api python - < validation/check_compose_workers.py
-```
-
-The check sends synthetic input through the portal proxies and internal worker endpoints. It verifies access denial, database readiness, prediction, OCR text, selectable report content and a 30-page v4.3 draft. It does not contact a lender or send email. The PDF container needs the rendering token and packaged fonts. It does not require database settings. The payout service and report generator both import the same Decimal arithmetic from backend/app/services/emi_schedule.py.
+After startup, verify the portal health URLs and confirm private workers require authorization. The PDF container needs the rendering token and packaged fonts. It does not require database settings. The payout service and report generator both import the same Decimal arithmetic from backend/app/services/emi_schedule.py.
 
 ## Database operations
 
@@ -355,9 +356,6 @@ a pool slot, DB_CONNECT_TIMEOUT covers driver connection attempts, DB_COMMAND_TI
 bounds commands and DB_POOL_RECYCLE limits connection age at checkout. DB_USE_PGBOUNCER
 disables both statement caches. Dispose read_engine separately at shutdown if distinct.
 
-Run python -m pytest validation/test_loan_asyncpg_writer_replica_pool.py from the repository root.
-Tests intercept driver connections and do not exercise real promotion or replication.
-
 ## Customer placement
 
 Single database deployments require no changes. Leave all CUSTOMER_CELL_*, CUSTOMER_SHARD_* and CUSTOMER_ROUTING_* variables absent. Login, signup and bearer authentication then use the existing database and credentials flow. Admin authentication is unchanged.
@@ -385,7 +383,7 @@ Login resolves an active mobile and constrains the user query to its UUID. Beare
 
 ### Rollout and rollback
 
-Run python validation/check_customer_home_cell_auth.py from the inner repo. The standalone check uses synthetic tokens, SQLite and mocked PostgreSQL queries. Stage ingress, reservations and login against isolated cells before enabling traffic. Keep related rows together and scope jobs, replicas and independent sessions to the same cell.
+Stage ingress, reservations and login against isolated cells before enabling traffic. Keep related rows together and scope jobs, replicas and independent sessions to the same cell.
 
 Fence writes, drain requests and reconcile data before moving customers. Publish complete closed snapshots atomically without WAL sidecars across all replicas, verify placement and then reopen traffic. Snapshots cannot detect stale replicas. Enforce required settings in routed deployment templates because removing every routing key enables single database mode. Only remove them after restoring and verifying a unified database.
 
@@ -419,12 +417,6 @@ Point isolated_dr at a maintenance database on an isolated disposable server wit
 
 For actual recovery provision a clean server, restore separately managed globals and extensions, verify the archive, then restore into a new empty database using pg_restore --single-transaction --dbname=NEW_DB with the appropriate recovery credentials. Unlike the drill, retain ownership and ACLs. Reconcile counts and balances with independent records, check permissions and application reads, then authorize cutover separately. Rebuild reporting via refresh. Logical dumps exclude cluster configuration and WAL. Recovery is limited to the snapshot time. Record elapsed drill time and snapshot age against recovery objectives.
 
-### Synthetic validation
-
-    python validation/test_loan_pg_snapshot_recovery.py
-
-Requires initdb, pg_ctl and psql too. Run as an ordinary user. The test clears inherited PG settings and starts its own password-protected loopback cluster in a temporary directory.
-
 ## Compute service
 
 From backend run `python -m uvicorn compute_worker:app --port 8091` with process environment variables supplied by the host. Set COMPUTE_SERVICE_TOKEN to the same high-entropy ASCII secret on the API and workers. The worker requires it at startup. Keep the service private, use TLS across hosts and exclude headers and bodies from logs. It receives financial features or document bytes. No database, storage or user credentials are needed.
@@ -438,8 +430,6 @@ GET /health reports process liveness and role without authentication. POST reque
 
 Per process, each pool supports PREDICTION_ or OCR_ followed by MAX_CONCURRENCY (2), MAX_WAITING (4), QUEUE_TIMEOUT_SECONDS (2) and EXECUTION_TIMEOUT_SECONDS (15 prediction, 110 OCR). Size API timeouts for queue and execution time. The API retains its prediction gate and uses OCR_SERVICE_TIMEOUT_SECONDS (120) for OCR network operations. Overload returns 503. Remote failures yield prediction unavailability or an UNAVAILABLE OCR record for later reprocessing. No automatic local retry.
 
-Run synthetic tests from the repo root with backend on PYTHONPATH using `python -m pytest validation/test_private_compute_bridge.py`.
-
 ## PDF service
 
 Run from the inner repository root with the backend runtime and fonts available.
@@ -451,11 +441,6 @@ Inject the same high-entropy ASCII PDF_WORKER_TOKEN (at least 32 characters) int
 GET /health checks token configuration. POST /v1/report, /v1/estimate and /v1/agreement accept bearer-authenticated JSON from backend/app/services/pdf_client.py and return application/pdf. Keep API and worker versions matched. The API owns authorization, share redaction, report caching, evidence verification, signing transactions, hashing and storage. The worker receives sensitive projected fields and base64 attachments in memory.
 
 Each process accepts one render at a time. Scale processes or replicas behind an internal load balancer. A busy process returns 503 even if another process is idle. Requests including base64 overhead and client PDF responses are limited to 64 MiB each. Client connect and read inactivity timeouts are 3 and 60 seconds. Configured workers fail closed without local retries. Stored artifacts bypass rendering. Legacy v4.0/v4.1 countersigning calls the synchronous agreement_pdf helper from instruments.py. The API runs this legacy call in a thread pool.
-
-Run synthetic validation from the root in PowerShell.
-
-    $env:PYTHONPATH = "backend"
-    python -m pytest validation/test_internal_pdf_lane.py -q
 
 ## Previous portal screens and workflow diagrams
 

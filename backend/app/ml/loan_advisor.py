@@ -10,7 +10,10 @@ Features:
 - Decision engine (ML + bank rules)
 """
 
-import joblib
+import logging
+from time import perf_counter
+from datetime import timezone
+from app.ml.bundle import ARTIFACT_ID, FEATURE_SCHEMA, IntegrityError, load_bundle
 import numpy as np
 import pandas as pd
 from typing import Dict, Any, List, Tuple, Optional
@@ -603,7 +606,8 @@ class LoanAdvisor:
     """Main loan advisor combining all components"""
     
     def __init__(self):
-        self.artifact_version = 'unknown'
+        self.artifact_version = None
+        self.load_failure = None
         self.model = None
         self.ohe = None
         self.scaler = None
@@ -625,42 +629,36 @@ class LoanAdvisor:
     def _load_model(self):
         """Load the packaged model and its encoders."""
         try:
-            MODEL_JOB_PATH = os.path.join(BASE_DIR, "loan_model.joblib")
-            ENCODER_JOB_PATH = os.path.join(BASE_DIR, "loan_encoders.joblib")
-            
-            if os.path.exists(MODEL_JOB_PATH):
-                model_data = joblib.load(MODEL_JOB_PATH)
-                self.model = model_data['model']
-                self.model.set_params(n_jobs=1)
-                self.feature_names = model_data.get('feature_names', [])
-                self.artifact_version = str(model_data.get("version", "unknown"))
-            
-            if os.path.exists(ENCODER_JOB_PATH):
-                encoder_data = joblib.load(ENCODER_JOB_PATH)
-                self.ohe = encoder_data['ohe']
-                self.scaler = encoder_data['scaler']
-                self.cat_cols = encoder_data['cat_columns']
-                self.num_cols = encoder_data['num_columns']
-                print(f"DEBUG: Banking Data Encoders loaded")
-            
-            # Setup SHAP if available
-            try:
-                import shap
-                self.shap_explainer = shap.TreeExplainer(self.model)
-                print("DEBUG: Centralized Risk Explainer (SHAP) Active")
-            except:
-                # Keep the optional explanation dependency from disabling the model,
-                # including when stdout uses a Windows code page without Unicode.
-                print("SHAP fallback active")
-        except Exception as e:
-            print(f"Error loading real-bank model: {e}")
-            self.model = None
-                
-        except Exception as e:
-            print(f"Warning: Could not load model - {e}")
-            import traceback
-            traceback.print_exc()
-    
+            data, enc = load_bundle(BASE_DIR)
+            model = data["model"]
+            model.set_params(n_jobs=1)
+            self.ohe, self.scaler = enc["ohe"], enc["scaler"]
+            self.cat_cols, self.num_cols = list(enc["cat_columns"]), list(enc["num_columns"])
+            self.feature_names = list(data["feature_names"])
+            version = str(data.get("version") or "").strip()
+            columns = list(self.ohe.get_feature_names_out(self.cat_cols)) + self.num_cols
+            if (not version or len(version) > 42 or columns != self.feature_names
+                    or columns != model.get_booster().feature_names
+                    or list(self.scaler.get_feature_names_out(self.num_cols)) != self.num_cols
+                    or list(model.classes_) != [0, 1]):
+                raise ValueError("Incompatible model schema")
+            self.artifact_version = version
+            self.model = model
+        except IntegrityError:
+            self.load_failure = "artifact_digest_mismatch"
+        except OSError:
+            self.load_failure = "artifact_unavailable"
+        except Exception:
+            self.load_failure = "artifact_incompatible"
+        if self.load_failure:
+            logging.getLogger(__name__).error("Inference disabled: %s", self.load_failure)
+            return
+        try:
+            import shap
+            self.shap_explainer = shap.TreeExplainer(self.model)
+        except Exception:
+            logging.getLogger(__name__).info("Using rule explanations")
+
     def analyze(self, user_input: Dict[str, Any]) -> Dict[str, Any]:
         """
         Main analysis function
@@ -675,6 +673,9 @@ class LoanAdvisor:
         - coapplicant_income, coapplicant_employment, coapplicant_relationship
         """
         
+        started = perf_counter()
+        from app.ml.features import validate_features
+        validate_features(user_input)
         # 1. System-derived calculations
         monthly_income = float(user_input.get('monthly_income', 0))
         monthly_debt = float(user_input.get('monthly_debt_payments', 0))
@@ -705,7 +706,7 @@ class LoanAdvisor:
             'number_of_dependents': user_input.get('number_of_dependents', 0),
             'home_ownership_status': user_input.get('home_ownership_status', 'Rent'),
             'property_area': user_input.get('property_area', 'Urban'),
-            'coapplicant_income': user_input.get('coapplicant_income', 0),
+            'coapplicant_income': user_input.get('coapplicant_income') or 0,
             'cibil_score': user_input.get('cibil_score'),  # Manual CIBIL score
         }
         
@@ -730,6 +731,8 @@ class LoanAdvisor:
         self._raw_model_score = None
         from app.services.affordability import MANUAL_PURPOSES
         manual = profile["loan_purpose"] in MANUAL_PURPOSES
+        self.fallback_reason = "manual_purpose" if manual else self.load_failure
+        self.explanation_method = "none" if manual else "rules"
         approval_probability = 0.0 if manual else self._predict(profile)
 
         # 6. Co-applicant evaluation
@@ -746,6 +749,9 @@ class LoanAdvisor:
         if joint:
             decision = "PENDING_REVIEW"
             decision_reason = "Joint borrowing requested. Verify product eligibility, separate consent, income and debts for both borrowers."
+        elif manual:
+            decision = "PENDING_REVIEW"
+            decision_reason = "This loan purpose requires manual assessment."
         elif self._raw_model_score is None:
             decision = "PENDING_REVIEW"
             decision_reason = "Model unavailable. Manual assessment required."
@@ -760,13 +766,31 @@ class LoanAdvisor:
         
         # Preserve the legacy percentage scale. Flag fallback records separately.
         display_score = round(approval_probability * 100, 1)
+        scored = self._raw_model_score is not None
+        version = f"xgboost_{self.artifact_version}" if scored else "rules_only"
+        metadata = {
+            "model_name": type(self.model).__name__ if scored else None,
+            "model_version": version,
+            "artifact_id": ARTIFACT_ID if scored else None,
+            "feature_schema_version": FEATURE_SCHEMA,
+            "predicted_at": datetime.now(timezone.utc).isoformat(),
+            "inference_ms": round((perf_counter() - started) * 1000, 3),
+            "decision_source": "manual_review" if decision == "PENDING_REVIEW" else "model_and_rules",
+            "fallback_reason": self.fallback_reason,
+            "explanation_method": self.explanation_method,
+            "explanation_count": len(explanations),
+            "prediction_result": round(self._raw_model_score * 100, 1) if scored else None,
+        }
+        logging.getLogger(__name__).info("Inference ms=%s version=%s fallback=%s",
+                                         metadata["inference_ms"], version, self.fallback_reason)
         return {
+            "inference_metadata": metadata,
             "application_date": application_date,
             "decision": decision,
             "decision_reason": decision_reason,
             "approval_probability": display_score,  # Granular score (e.g. 56.4, 78.2)
             "ml_probability": round(self._raw_model_score * 100, 1) if self._raw_model_score is not None else display_score,
-            "model_version": f"xgboost_{self.artifact_version}" if self._raw_model_score is not None else "rules_only",
+            "model_version": version,
             "credit_score": {
                 "min": credit_min,
                 "max": credit_max,
@@ -800,7 +824,7 @@ class LoanAdvisor:
     
     def _predict(self, profile: Dict[str, Any]) -> float:
         """
-        Get approval probability using the XGBoost model (v3.0).
+        Get approval probability using the XGBoost model.
         Uses OHE and StandardScaler for banking precision.
         """
         if self.model is None or self.ohe is None:
@@ -808,9 +832,8 @@ class LoanAdvisor:
         
         try:
             # Value mappings matching training data
-            edu_map = {'High School': 'High School', 'Bachelor': 'Bachelor', 'Master': 'Master', 'PhD': 'PhD', 'Associate': 'Associate'}
-            home_map = {'Own': 'OWN', 'Rent': 'RENT', 'Mortgage': 'MORTGAGE', 'Other': 'OTHER'}
-            defaults_map = {'Yes': 'Yes', 'No': 'No'}
+            education = profile["education_level"]
+            education = {"High School": "HighSchool", "PhD": "Doctorate"}.get(education, education)
 
             # Preprocess inputs
             person_age = float(profile.get('age', 30))
@@ -819,11 +842,11 @@ class LoanAdvisor:
             loan_amnt = float(profile.get('loan_amount', 0))
             credit_score = int(profile.get('cibil_score', 650))
             
-            raw_data = pd.DataFrame([{
-                'person_education': edu_map.get(profile.get('education_level', 'Bachelor'), 'Bachelor'),
-                'person_home_ownership': home_map.get(profile.get('home_ownership_status', 'Rent'), 'RENT'),
-                'loan_intent': canonical_purpose(profile.get('loan_purpose', 'PERSONAL')),
-                'previous_loan_defaults_on_file': defaults_map.get(str(profile.get('previous_loan_defaults', 'No')), 'No'),
+            raw = {
+                'person_education': education,
+                'person_home_ownership': profile['home_ownership_status'].upper(),
+                'loan_intent': profile['loan_purpose'],
+                'previous_loan_defaults_on_file': profile['previous_loan_defaults'],
                 'person_age': person_age,
                 'person_income': person_income,
                 'person_emp_exp': person_emp_exp,
@@ -831,31 +854,22 @@ class LoanAdvisor:
                 'loan_percent_income': (loan_amnt / person_income) if person_income > 0 else 0.5,
                 'cb_person_cred_hist_length': max(0, person_age - 21),
                 'credit_score': credit_score
-            }])
+            }
+            encoded = self.ohe.transform(pd.DataFrame([raw], columns=self.cat_cols))
+            scaled = self.scaler.transform(pd.DataFrame([raw], columns=self.num_cols))
+            values = np.column_stack((encoded, scaled))
+            if not np.isfinite(values).all() or encoded.sum() != len(self.cat_cols):
+                raise ValueError("Invalid transformed features")
+            input_df = pd.DataFrame(values, columns=self.feature_names)
+            self._last_raw_input = raw
 
-            # Apply OneHotEncoding
-            encoded = self.ohe.transform(raw_data[self.cat_cols])
-            df_ohe = pd.DataFrame(encoded, columns=self.ohe.get_feature_names_out(self.cat_cols))
-            
-            # Apply Scaling
-            df_num_scaled = pd.DataFrame(self.scaler.transform(raw_data[self.num_cols]), columns=self.num_cols)
-            
-            # Combine and reorder
-            input_df = pd.concat([df_ohe, df_num_scaled], axis=1)
-            for col in self.feature_names:
-                if col not in input_df.columns: input_df[col] = 0
-            input_df = input_df[self.feature_names]
-
-            self._last_processed_input = input_df
-            self._last_raw_input = raw_data.to_dict('records')[0]
-            
             # Get probability 
             # Preserve the existing class-0 convention for compatibility only.
             proba = self.model.predict_proba(input_df)[0]
             
             # Dataset label semantics remain unverified.
             ml_score = float(proba[0])
-            if not np.isfinite(ml_score):
+            if not 0 <= ml_score <= 1:
                 raise ValueError("Invalid model output")
             
             # --- CALIBRATION LAYER ---
@@ -863,11 +877,12 @@ class LoanAdvisor:
             # We apply business logic guardrails to ensure sanity.
             
             final_score = self._calibrate_score(ml_score, profile)
+            self._last_processed_input = input_df
             self._raw_model_score = ml_score
             return final_score
             
-        except Exception as e:
-            print(f"Prediction Error: {e}")
+        except Exception:
+            self.fallback_reason = "prediction_failed"
             return self._rule_based_score(profile)
 
     def _calibrate_score(self, ml_score: float, profile: Dict[str, Any]) -> float:
@@ -942,8 +957,6 @@ class LoanAdvisor:
             if self.shap_explainer is None or getattr(self, '_last_processed_input', None) is None:
                 return self.explainer.explain(profile, 0.5)  # Fallback to rule-based
             
-            import shap
-            
             # Compute SHAP values
             shap_values = self.shap_explainer.shap_values(self._last_processed_input)
             
@@ -953,6 +966,8 @@ class LoanAdvisor:
             else:
                 shap_vals = -shap_values[0]  # Binary XGBoost explains class-1 log odds.
             
+            if np.shape(shap_vals) != (len(self.feature_names),) or not np.isfinite(shap_vals).all():
+                raise ValueError("Invalid explanation")
             # Build feature importance list
             feature_importance = []
             for idx, feat_name in enumerate(self.feature_names):
@@ -1005,12 +1020,9 @@ class LoanAdvisor:
                     "shap_value": float(round(abs(feat["_shap_value"]), 6))  # Convert numpy float to Python float
                 })
             
-            return result  # Top 6 factors with SHAP values
-            
-        except Exception as e:
-            print(f"SHAP Explanation error: {e}")
-            import traceback
-            traceback.print_exc()
+            self.explanation_method = "tree_shap"
+            return result
+        except Exception:
             return self.explainer.explain(profile, 0.5)
     
     def _get_shap_description(self, feature_name: str, shap_value: float, user_input: Dict) -> str:

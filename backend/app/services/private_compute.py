@@ -10,6 +10,7 @@ from app.services.capacity import unavailable
 
 
 class Prediction(LoanAdvisorResponse):
+    inference_metadata: dict | None = None
     model_version: str = Field(min_length=1)
     ml_probability: float = Field(ge=0, le=100)
     approval_probability: float = Field(ge=0, le=100)

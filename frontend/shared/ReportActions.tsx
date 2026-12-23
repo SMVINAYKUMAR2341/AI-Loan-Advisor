@@ -59,6 +59,15 @@ export function ReportActions({ reference, load, agreement = false }: Props) {
       if (!agreement && response.status === 400) message = "Loan analysis is not yet available.";
       if (!response.ok || !response.headers.get("content-type")?.includes("application/pdf")) throw Error();
       const blob = await response.blob();
+      const expected = response.headers.get("X-Content-SHA256");
+      if (expected && globalThis.crypto?.subtle) {
+        const hash = await crypto.subtle.digest("SHA-256", await blob.arrayBuffer());
+        const actual = Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, "0")).join("");
+        if (actual !== expected.toLowerCase()) {
+          message = "PDF integrity check failed. Please try again.";
+          throw Error();
+        }
+      }
       if (signal.aborted) return;
       if (!preview) return save(blob, filename);
       setFile(blob);

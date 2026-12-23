@@ -250,8 +250,18 @@ export async function login(data: LoginData): Promise<LoginResponse> {
 }
 
 export function logout(): void {
+    const token = getToken();
+    if (token) {
+        void fetch(API_BASE_URL + '/logout', {
+            method: 'POST', headers: {Authorization: 'Bearer ' + token}, keepalive: true,
+        }).catch(() => undefined);
+    }
+    for (const key of ['user_id', 'customer_id', 'first_name', 'access_token']) {
+        localStorage.removeItem(key);
+        sessionStorage.removeItem(key);
+    }
     removeToken();
-    window.location.href = '/login';
+    window.location.replace('/login');
 }
 
 // =============================================================================
@@ -330,12 +340,22 @@ export async function submitLoanApplication(data: Record<string, unknown>): Prom
 }
 
 export async function getMyApplications(): Promise<ApplicationItem[]> {
-    const response = await authFetch(`${API_BASE_URL}/my-applications`);
-    if (!response.ok) {
-        const error: ApiError = await response.json();
-        throw new Error(error.detail || 'Failed to fetch applications');
+    return applicationPages('/my-applications');
+}
+
+async function applicationPages(path: string): Promise<ApplicationItem[]> {
+    const rows: ApplicationItem[] = [];
+    const query = new URLSearchParams({limit: '100'});
+    for (;;) {
+        const response = await authFetch(`${API_BASE_URL}${path}?${query}`);
+        if (!response.ok) throw new Error((await response.json()).detail || 'Failed to fetch applications');
+        const page: ApplicationItem[] = await response.json();
+        rows.push(...page);
+        if (page.length < 100) return rows;
+        const next = page[page.length - 1].id;
+        if (!next || next === query.get('cursor')) throw new Error('Invalid loan cursor');
+        query.set('cursor', next);
     }
-    return response.json();
 }
 
 export async function getApplicationDetail(applicationId: string): Promise<ApplicationItem> {
@@ -432,12 +452,7 @@ export async function getActivityLog(limit: number = 50): Promise<{ total_events
 // =============================================================================
 
 export async function getAllApplications(): Promise<ApplicationItem[]> {
-    const response = await authFetch(`${API_BASE_URL}/applications`);
-    if (!response.ok) {
-        const error: ApiError = await response.json();
-        throw new Error(error.detail || 'Failed to fetch applications');
-    }
-    return response.json();
+    return applicationPages('/applications');
 }
 
 export async function submitReview(applicationId: string, decision: string, justification: string): Promise<{ message: string; review_id: string }> {

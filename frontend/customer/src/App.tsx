@@ -1,16 +1,17 @@
+import { lazy, Suspense } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { BrowserRouter, Routes, Route, useLocation } from "react-router-dom";
 import Index from "./pages/Index";
 import NotFound from "./pages/NotFound";
 import Login from "@/features/auth/Login";
-import Signup from "@/features/auth/Signup";
-import Dashboard from "@/features/dashboard/Dashboard";
+const Signup = lazy(() => import("@/features/auth/Signup"));
+const Dashboard = lazy(() => import("@/features/dashboard/Dashboard"));
 import { AIChatbot } from "@/features/chatbot/AIChatbot";
 
 import { Toaster } from "./components/ui/toaster";
 
-import Finder from "@/features/loans/Finder";
-import Estimate from "@/features/loans/Estimate";
+const Finder = lazy(() => import("@/features/loans/Finder"));
+const Estimate = lazy(() => import("@/features/loans/Estimate"));
 
 function SiteChat() {
   const {pathname} = useLocation();
@@ -22,6 +23,7 @@ const queryClient = new QueryClient();
 const App = () => (
   <QueryClientProvider client={queryClient}>
     <BrowserRouter>
+      <Suspense fallback={<div role="status" className="p-6">Loading…</div>}>
       <Routes>
         <Route path="/" element={<Index />} />
         <Route path="/schemes" element={<Finder />} />
@@ -32,6 +34,7 @@ const App = () => (
         {/* ADD ALL CUSTOM ROUTES ABOVE THE CATCH-ALL "*" ROUTE */}
         <Route path="*" element={<NotFound />} />
       </Routes>
+      </Suspense>
       <SiteChat />
       <Toaster />
     </BrowserRouter>

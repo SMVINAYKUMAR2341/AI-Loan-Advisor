@@ -278,13 +278,21 @@ async function readRepaymentSchedule(): Promise<ScheduleRow[]> {
 export const adminApi = {
     // Auth
     // Auth
-    login: async (credentials: { email: string; password: string; pin: string; admin_id: string }) => {
+    login: async (credentials: { email: string; password: string; pin: string; admin_id: string; otp?: string }) => {
         try {
-            const res = await fetch(`${API_BASE_URL}/admin/login`, {
+            const submit = (otp?: string) => fetch(`${API_BASE_URL}/admin/login`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(credentials)
+                body: JSON.stringify({ ...credentials, otp })
             });
+            let res = await submit(credentials.otp);
+            if (res.status === 401 && !credentials.otp) {
+                const error = await res.clone().json().catch(() => null);
+                if ([error?.detail, error?.message, error?.error?.message].includes('Authenticator code required')) {
+                    const otp = window.prompt('Enter the six-digit code from your authenticator app')?.trim();
+                    if (otp) res = await submit(otp);
+                }
+            }
             return readAuthResponse(res, 'Login');
         } catch (error) {
             if (error instanceof TypeError) {
@@ -298,9 +306,26 @@ export const adminApi = {
     getStats: () => apiFetch<DashboardStats>('/admin/dashboard/stats'),
 
     // Applications
-    getApplications: (status?: string) => {
-        const query = status ? `?${new URLSearchParams({ status })}` : '';
-        return apiFetch<any[]>(`/admin/applications${query}`);
+    getPayoutCandidates: async () => {
+        const rows: any[] = [];
+        for (;;) {
+            const page = await apiFetch<any[]>(`/admin/payout-candidates?offset=${rows.length}`);
+            rows.push(...page);
+            if (page.length < 100) return rows;
+        }
+    },
+    getApplications: async (status?: string) => {
+        const query = new URLSearchParams({ limit: '100' });
+        if (status) query.set('status', status);
+        const rows: any[] = [];
+        for (;;) {
+            const page = await apiFetch<any[]>(`/admin/applications?${query}`);
+            rows.push(...page);
+            if (page.length < 100) return rows;
+            const next = page[page.length - 1].id;
+            if (!next || next === query.get('cursor')) throw new Error('Invalid loan cursor');
+            query.set('cursor', next);
+        }
     },
 
     getApplicationDetails: (id: string) =>
@@ -422,6 +447,7 @@ export const adminApi = {
     // Admin Profile
     getProfile: () =>
         apiFetch<{
+            permissions: string[];
             id: string;
             customer_id: string;
             email: string;
@@ -434,20 +460,23 @@ export const adminApi = {
 
     updateProfile: (data: { first_name?: string; last_name?: string; email?: string }) =>
         apiFetch<{ message: string }>(
-            `/admin/profile?${new URLSearchParams(data as Record<string, string>).toString()}`,
-            { method: 'PUT' }
+            '/admin/profile',
+            { method: 'PUT', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(data) }
         ),
 
     changePassword: (currentPassword: string, newPassword: string) =>
         apiFetch<{ message: string }>(
-            `/admin/change-password?current_password=${encodeURIComponent(currentPassword)}&new_password=${encodeURIComponent(newPassword)}`,
-            { method: 'PUT' }
+            '/admin/change-password',
+            { method: 'PUT', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ current_password: currentPassword, new_password: newPassword }) }
         ),
 
     changePin: (currentPin: string, newPin: string) =>
         apiFetch<{ message: string }>(
-            `/admin/change-pin?current_pin=${encodeURIComponent(currentPin)}&new_pin=${encodeURIComponent(newPin)}`,
-            { method: 'PUT' }
+            '/admin/change-pin',
+            { method: 'PUT', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ current_pin: currentPin, new_pin: newPin }) }
         ),
 
     // Support Tickets

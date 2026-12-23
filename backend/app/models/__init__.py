@@ -141,6 +141,8 @@ class LoanApplication(Base):
         CheckConstraint(
             f"lifecycle_status IN ({sql_state_list()})", name="ck_loan_applications_lifecycle_status"
         ),
+        Index("ix_loan_applications_user_created_id", "user_id", "created_at", "id"),
+        Index("ix_loan_applications_created_id", "created_at", "id"),
         Index("ix_loan_applications_lifecycle_status", "lifecycle_status"),
     )
     
@@ -221,7 +223,7 @@ class LoanPrediction(Base):
     shap_summary = Column(JSONB)  # Top contributing features
     
     # Model versioning for reproducibility
-    model_version = Column(String(50), default="xgboost_v1.0")
+    model_version = Column(String(50), default="unknown")
     
     # Immutability timestamp
     created_at = Column(DateTime(timezone=True), server_default=func.now())
@@ -1015,6 +1017,7 @@ class TicketMessage(Base):
     Can be from Customer or Admin.
     """
     __tablename__ = "ticket_messages"
+    __table_args__ = (Index("ix_ticket_messages_ticket_created_id", "ticket_id", "created_at", "id"),)
     
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4, index=True)
     ticket_id = Column(UUID(as_uuid=True), ForeignKey("support_tickets.id"), nullable=False, index=True)

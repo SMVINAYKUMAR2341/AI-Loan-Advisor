@@ -298,22 +298,31 @@ async def active_disbursement(db, application_id):
     return result.scalars().first()
 
 
-async def evaluate(db, application) -> Evaluation:
+async def evaluate(db, application, *, lock=False) -> Evaluation:
     """Every precondition of paying out ``application`` (module docstring), read in ``db``."""
-    agreement = (await db.execute(
-        select(models.LoanAgreement).where(models.LoanAgreement.application_id == application.id)
-    )).scalars().first()
-    account = (await db.execute(
-        select(models.BankAccountDetails).where(models.BankAccountDetails.application_id == application.id)
-    )).scalars().first()
-    documents = (await db.execute(
+    def checked(statement):
+        if lock:
+            return statement.with_for_update().execution_options(populate_existing=True)
+        return statement
+
+    agreement = await db.scalar(checked(select(models.LoanAgreement).where(
+        models.LoanAgreement.application_id == application.id,
+        models.LoanAgreement.user_id == application.user_id,
+    )))
+    account = await db.scalar(checked(select(models.BankAccountDetails).where(
+        models.BankAccountDetails.application_id == application.id,
+        models.BankAccountDetails.user_id == application.user_id,
+    )))
+    documents = (await db.execute(checked(
         select(
             models.KYCDocument.id,
             models.KYCDocument.document_type,
             models.KYCDocument.verification_status,
             models.KYCDocument.uploaded_at,
-        ).where(models.KYCDocument.application_id == application.id)
-    )).all()
+        ).where(models.KYCDocument.application_id == application.id,
+                models.KYCDocument.user_id == application.user_id)
+        .order_by(models.KYCDocument.id)
+    ))).all()
     existing = await active_disbursement(db, application.id)
     instalments = await db.scalar(
         select(func.count(models.Repayment.id)).where(models.Repayment.application_id == application.id)

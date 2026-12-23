@@ -8,7 +8,7 @@ import { JointReview } from '@/features/loans/JointReview';
 import { Invitations, ParticipationChoice, PurposeFields, SecurityCase } from '@/features/loans/Underwriting';
 import { LoanCentre } from '@/features/loans/LoanCentre';
 import { emptyIntake, type Intake } from '../../../../shared/underwriting';
-import { API_BASE_URL } from "@/services/api";
+import { API_BASE_URL, logout as endCustomerSession } from "@/services/api";
 import { useNavigate } from "react-router-dom";
 import { SmokeyBackground } from "@/components/ui/login-form";
 import { LifecycleTimeline, statusLabel } from "@/features/loans/LifecycleTimeline";
@@ -1210,13 +1210,7 @@ export default function Dashboard() {
         }
     }, [activeSection, selectedApplicationId, verificationOpen, kycStatus, kycLoading, kycError]);
 
-    const handleLogout = () => {
-        ["user_id", "customer_id", "first_name", "access_token"].forEach((key) => {
-            localStorage.removeItem(key);
-            sessionStorage.removeItem(key);
-        });
-        navigate("/login", { replace: true });
-    };
+    const handleLogout = endCustomerSession;
 
     const handleSectionChange = (key: SectionKey) => {
         // Opening "Apply for Loan" from the menu starts from the form, not a stale KYC screen

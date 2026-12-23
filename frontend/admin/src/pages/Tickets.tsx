@@ -13,11 +13,10 @@ import {
     MessageSquare,
     Search,
     Send,
-    CheckCircle,
     User,
     RefreshCw
 } from 'lucide-react';
-import { adminApi } from '@/services/api';
+import { adminApi, apiFetch, downloadFile } from '@/services/api';
 import { useToast } from '@/hooks/use-toast';
 import { format } from 'date-fns';
 
@@ -29,17 +28,22 @@ interface Ticket {
     priority: string;
     status: string;
     created_at: string;
-    user_id: string;
+    sla_due_at: string;
+    can_assign: boolean;
+    assigned_agent_id?: string;
+    next_statuses: string[];
 }
 
 interface Message {
     id: string;
+    has_attachment: boolean;
     sender_type: string;
     message: string;
     created_at: string;
 }
 
 interface TicketDetail extends Ticket {
+    has_more: boolean;
     messages: Message[];
     user?: {
         first_name: string;
@@ -59,10 +63,41 @@ export default function Tickets() {
     const messagesEndRef = useRef<HTMLDivElement>(null);
     const { toast } = useToast();
 
-    const list = useAdminFeed<Ticket[]>("tickets-" + filterStatus, () => adminApi.getTickets(filterStatus));
-    const detail = useAdminFeed<TicketDetail>("ticket-" + ticketId, () => adminApi.getTicketDetails(ticketId), !!ticketId);
+    const [offset, setOffset] = useState(0);
+    const [older, setOlder] = useState(0);
+    const [query, setQuery] = useState("");
+    const [showHistory, setShowHistory] = useState(false);
+    useEffect(() => {
+        const timer = setTimeout(() => {setQuery(searchQuery); setOffset(0);}, 300);
+        return () => clearTimeout(timer);
+    }, [searchQuery]);
+    const url = "/admin/tickets?" + new URLSearchParams({status: filterStatus, q: query, offset: String(offset)});
+    const path = "/admin/tickets/" + ticketId;
+    const list = useAdminFeed<Ticket[]>(url, () => apiFetch<Ticket[]>(url));
+    const detail = useAdminFeed<TicketDetail>(path + "-" + older,
+        () => apiFetch<TicketDetail>(path + "?offset=" + older), !!ticketId);
+    type Event = {action: string; status: string; note?: string; created_at: string};
+    const history = useAdminFeed<Event[]>(path + "/history", () => apiFetch<Event[]>(path + "/history"), !!ticketId && showHistory);
+    const assign = async (ticket: Ticket) => {
+        const agent_id = window.prompt("Active support agent UUID", ticket.assigned_agent_id ?? "");
+        if (!agent_id) return;
+        try {
+            await apiFetch("/admin/tickets/" + ticket.id + "/assignment", {method:"PUT", body:JSON.stringify({agent_id})});
+            void list.refetch();
+        } catch { toast({title:"Assignment failed. Check agent ID and sign-in freshness.", variant:"destructive"}); }
+    };
+    const addNote = async () => {
+        const message = window.prompt("Internal note visible only to staff");
+        if (!message?.trim()) return;
+        try {
+            await apiFetch(path + "/notes", {method:"POST", body: JSON.stringify({message})});
+            setShowHistory(true);
+            void history.refetch();
+        } catch { toast({title:"Note not saved", variant:"destructive"}); }
+    };
     const { data: tickets = [], isLoading: loading } = list;
-    const { data: selectedTicket, isLoading: loadingDetails } = detail;
+    const { isLoading: loadingDetails } = detail;
+    const selectedTicket = detail.error ? undefined : detail.data;
     const fetchTickets = () => {
         void list.refetch();
         if (ticketId) void detail.refetch();
@@ -70,7 +105,7 @@ export default function Tickets() {
     const handleTicketSelect = (id: string) => {
         if (sending || id === ticketId) return;
         setReplyText("");
-        setTicketId(id);
+        setOlder(0); setShowHistory(false); setTicketId(id);
     };
     useEffect(() => {
         if (selectedTicket) scrollToBottom();
@@ -85,7 +120,7 @@ export default function Tickets() {
         setSending(true);
         try {
             await adminApi.replyTicket(selectedTicket.id, replyText);
-            setReplyText('');
+            setReplyText(''); setOlder(0);
 
             fetchTickets();
 
@@ -102,7 +137,9 @@ export default function Tickets() {
     const handleUpdateStatus = guardAction(activeActions, "handleSendReply", async (status: string) => {
         if (!selectedTicket) return;
         try {
-            await adminApi.updateTicketStatus(selectedTicket.id, status);
+            const resolution_summary = status === "RESOLVED" ? window.prompt("Customer-visible resolution summary") : undefined;
+            if (status === "RESOLVED" && !resolution_summary?.trim()) return;
+            await apiFetch(path + "/status", {method:"PUT", body:JSON.stringify({status, resolution_summary})});
             toast({ title: 'Status Updated', description: `Ticket marked as ${status}` });
 
             fetchTickets();
@@ -121,10 +158,7 @@ export default function Tickets() {
         }, 100);
     };
 
-    const filteredTickets = tickets.filter(t =>
-        t.subject.toLowerCase().includes(searchQuery.toLowerCase()) ||
-        t.ticket_id.toLowerCase().includes(searchQuery.toLowerCase())
-    );
+    const filteredTickets = tickets;
 
     const getStatusColor = (status: string) => {
         switch (status) {
@@ -164,12 +198,12 @@ export default function Tickets() {
                                 />
                             </div>
                             <div className="flex gap-2 overflow-x-auto pb-2 scrollbar-hide">
-                                {['ALL', 'OPEN', 'IN_PROGRESS', 'RESOLVED'].map((status) => (
+                                {['ALL', 'OPEN', 'ASSIGNED', 'IN_PROGRESS', 'WAITING_FOR_CUSTOMER', 'ESCALATED', 'RESOLVED', 'CLOSED', 'REOPENED'].map((status) => (
                                     <Button
                                         key={status}
                                         variant={filterStatus === status ? 'default' : 'outline'}
                                         size="sm"
-                                        onClick={() => setFilterStatus(status)}
+                                        onClick={() => { setOffset(0); setFilterStatus(status); }}
                                         className={`text-xs h-7 rounded-full ${filterStatus === status ? 'bg-teal-500 hover:bg-teal-600' : 'bg-transparent border-gray-700 text-gray-400'}`}
                                     >
                                         {status.replace('_', ' ')}
@@ -177,6 +211,8 @@ export default function Tickets() {
                                 ))}
                             </div>
                         </div>
+                        {offset > 0 && <Button size="sm" onClick={() => setOffset(offset-50)}>Previous</Button>}
+                        {tickets.length === 50 && <Button size="sm" onClick={() => setOffset(offset+50)}>Next</Button>}
                     </CardHeader>
                     <CardContent className="flex-1 p-0 overflow-y-auto custom-scrollbar">
                         {loading ? (
@@ -192,11 +228,11 @@ export default function Tickets() {
                                 {filteredTickets.map((ticket) => (
                                     <div
                                         key={ticket.id}
-                                        onClick={() => handleTicketSelect(ticket.id)}
+                                        onClick={() => ticket.can_assign ? assign(ticket) : handleTicketSelect(ticket.id)}
                                         className={`p-4 cursor-pointer hover:bg-gray-900/95 transition-colors ${selectedTicket?.id === ticket.id ? 'bg-teal-500/5 border-l-2 border-teal-500' : 'border-l-2 border-transparent'}`}
                                     >
                                         <div className="flex justify-between items-start mb-1">
-                                            <span className="font-mono text-xs text-gray-500">{ticket.ticket_id}</span>
+                                            <span className="font-mono text-xs text-gray-500">{ticket.ticket_id} {ticket.can_assign && (ticket.assigned_agent_id ? "Reassign" : "Assign")}</span>
                                             <span className="text-xs text-gray-500">{format(new Date(ticket.created_at), 'MMM d, HH:mm')}</span>
                                         </div>
                                         <h4 className="font-medium text-white mb-2 line-clamp-1">{ticket.subject}</h4>
@@ -241,16 +277,11 @@ export default function Tickets() {
                                     </div>
 
                                     <div className="flex gap-2">
-                                        {selectedTicket.status !== 'RESOLVED' && (
-                                            <Button size="sm" variant="outline" className="border-green-500/30 text-green-400 hover:bg-green-500/10" onClick={() => handleUpdateStatus('RESOLVED')}>
-                                                <CheckCircle className="h-4 w-4 mr-1" /> Resolve
-                                            </Button>
-                                        )}
-                                        {selectedTicket.status === 'RESOLVED' && (
-                                            <Button size="sm" variant="outline" className="border-gray-700 text-gray-400 hover:bg-gray-800" onClick={() => handleUpdateStatus('IN_PROGRESS')}>
-                                                Re-open
-                                            </Button>
-                                        )}
+                                        <select className="bg-gray-900 text-sm" aria-label="Change status" value=""
+                                            onChange={e => handleUpdateStatus(e.target.value)}>
+                                            <option disabled value="">Change status</option>
+                                            {selectedTicket.next_statuses.map(status => <option key={status}>{status}</option>)}
+                                        </select>
                                     </div>
                                 </div>
                             </CardHeader>
@@ -269,6 +300,15 @@ export default function Tickets() {
                                             </span>
                                         </div>
 
+                                        <div className="flex gap-2 flex-wrap text-xs">
+                                            Due {new Date(selectedTicket.sla_due_at).toLocaleString()}
+                                            <button onClick={addNote}>Add private note</button>
+                                            <button onClick={() => setShowHistory(!showHistory)}>Recent history</button>
+                                            {selectedTicket.has_more && <button onClick={() => setOlder(older+50)}>Older</button>}
+                                            {older > 0 && <button onClick={() => setOlder(older-50)}>Newer</button>}
+                                        </div>
+                                        {showHistory && !history.error && history.data?.map((event,i) =>
+                                            <p key={i} className="text-xs text-yellow-400">{event.created_at} {event.action} {event.status} {event.note}</p>)}
                                         {selectedTicket.messages.map((msg) => {
                                             const isAdmin = msg.sender_type === 'ADMIN';
                                             return (
@@ -284,6 +324,7 @@ export default function Tickets() {
                                                             : 'bg-gray-800 border border-gray-700 text-gray-200 rounded-tl-sm'
                                                             }`}>
                                                             <p className="text-sm whitespace-pre-wrap leading-relaxed">{msg.message}</p>
+                                                            {msg.has_attachment && <button onClick={() => downloadFile(path + "/attachments/" + msg.id, "support.txt").catch(() => toast({title:"Download failed"}))}>Download support.txt</button>}
                                                             <p className={`text-[10px] mt-1 ${isAdmin ? 'text-teal-400/70' : 'text-gray-500'} text-right`}>
                                                                 {format(new Date(msg.created_at), 'h:mm a')}
                                                             </p>
@@ -301,7 +342,7 @@ export default function Tickets() {
                             <div className="p-4 bg-gray-900/50 border-t border-gray-800 mt-auto">
                                 <div className="flex gap-3">
                                     <Textarea
-                                        placeholder="Type your reply..."
+                                        disabled={["CLOSED","RESOLVED"].includes(selectedTicket.status)} maxLength={8000} placeholder="Type your reply..."
                                         value={replyText}
                                         onChange={(e) => setReplyText(e.target.value)}
                                         className="min-h-[50px] max-h-[150px] bg-gray-800 border-gray-700 focus:border-teal-500/50 resize-none text-white"

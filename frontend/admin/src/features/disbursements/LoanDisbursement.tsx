@@ -141,7 +141,7 @@ const submitErrorFrom = (error: unknown): SubmitError => {
 export default function LoanDisbursement() {
   const {data, isPending: loading, isError, refetch: fetchData} =
     useAdminFeed<[ApprovedLoan[], DisbursementRecord[]]>("disbursements", () =>
-      Promise.all([adminApi.getApplications('APPROVED'), adminApi.getDisbursements()]));
+      Promise.all([adminApi.getPayoutCandidates(), adminApi.getDisbursements()]));
   const [approvedLoans, disbursements] = data ?? [[], []];
   const [selectedLoan, setSelectedLoan] = useState<ApprovedLoan | null>(null);
   const [check, setCheck] = useState<DisbursementCheck | null>(null);

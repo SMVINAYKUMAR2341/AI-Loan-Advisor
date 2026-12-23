@@ -15,7 +15,8 @@ logger = logging.getLogger(__name__)
 # directly (officer_review_schema, chatbot_model, the Cloudinary client) need
 # the .env values there as well. Variables that are already set, even to an
 # empty value, are never overridden.
-load_dotenv(ENV_FILE)
+if ENV_FILE is not None:
+    load_dotenv(ENV_FILE)
 
 # Database configuration: DATABASE_URL, or the Cloud SQL DB_* variables, plus
 # pool tuning. Raises ConfigError when no connection is configured.

@@ -4,14 +4,15 @@
 Write-Host "Checking DNS Resolution..." -ForegroundColor Yellow
 
 # Test with current DNS
-$currentDNS = nslookup ep-ancient-smoke-a1z5yh5g-pooler.ap-southeast-1.aws.neon.tech 2>&1
+if (-not $env:NEON_HOST) { throw "Set NEON_HOST to the database hostname only." }
+$currentDNS = nslookup $env:NEON_HOST 2>&1
 
 Write-Host "`nCurrent DNS Result:" -ForegroundColor Cyan
 $currentDNS
 
 # Try with Google DNS
 Write-Host "`n`nTrying with Google DNS (8.8.8.8)..." -ForegroundColor Yellow
-nslookup ep-ancient-smoke-a1z5yh5g-pooler.ap-southeast-1.aws.neon.tech 8.8.8.8
+nslookup $env:NEON_HOST 8.8.8.8
 
 Write-Host "`n`n=== FIX ===" -ForegroundColor Green
 Write-Host "If Google DNS works, you can switch your DNS settings:" -ForegroundColor White

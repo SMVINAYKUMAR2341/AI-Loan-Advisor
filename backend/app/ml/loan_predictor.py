@@ -4,29 +4,22 @@ Uses SMOTE + OneHotEncoding trained XGBoost model.
 Based on extra/Xgboost.ipynb approach.
 """
 
-import joblib
-import numpy as np
 import pandas as pd
 from typing import Dict, Any
-import os
-
-# Paths
-BASE_DIR = os.path.join(os.path.dirname(__file__), "artifacts")
-MODEL_PATH = os.path.join(BASE_DIR, "loan_model.joblib")
-ENCODER_PATH = os.path.join(BASE_DIR, "loan_encoders.joblib")
+from app.ml.loan_advisor import get_advisor
 
 # Value mappings for categorical fields (matching dataset values)
 EDUCATION_MAP = {
-    'High School': 'High School',
-    'HighSchool': 'High School',
+    'High School': 'HighSchool',
+    'HighSchool': 'HighSchool',
     'Associate': 'Associate',
     'Bachelor': 'Bachelor',
     "Bachelor's": 'Bachelor',
     'Master': 'Master',
     "Master's": 'Master',
     'Masters': 'Master',
-    'PhD': 'PhD',
-    'Doctorate': 'PhD'
+    'PhD': 'Doctorate',
+    'Doctorate': 'Doctorate'
 }
 
 HOME_OWNERSHIP_MAP = {
@@ -85,28 +78,11 @@ class LoanPredictor:
         self._load_model()
     
     def _load_model(self):
-        """Load the trained model and preprocessors"""
-        try:
-            # Load model
-            model_data = joblib.load(MODEL_PATH)
-            self.model = model_data['model']
-            self.feature_names = model_data.get('feature_names', [])
-            
-            # Load encoders
-            encoder_data = joblib.load(ENCODER_PATH)
-            self.ohe = encoder_data['ohe']
-            self.scaler = encoder_data['scaler']
-            self.cat_columns = encoder_data['cat_columns']
-            self.num_columns = encoder_data['num_columns']
-            
-            print(f"[LoanPredictor] Model loaded successfully (v3.0 - SMOTE+OHE)")
-            print(f"[LoanPredictor] Categorical columns: {self.cat_columns}")
-            print(f"[LoanPredictor] Numerical columns: {self.num_columns}")
-            print(f"[LoanPredictor] Total features: {len(self.feature_names)}")
-        except Exception as e:
-            print(f"[LoanPredictor] Error loading model: {e}")
-            self.model = None
-    
+        advisor = get_advisor()
+        self.model, self.ohe, self.scaler = advisor.model, advisor.ohe, advisor.scaler
+        self.cat_columns, self.num_columns = advisor.cat_cols, advisor.num_cols
+        self.feature_names = advisor.feature_names
+
     def preprocess_input(self, loan_data: Dict[str, Any]) -> pd.DataFrame:
         """
         Convert raw loan application data to model input format.
@@ -184,22 +160,13 @@ class LoanPredictor:
             # Combine
             input_data = pd.concat([df_ohe, df_num_scaled], axis=1)
             
-            # Ensure column order matches training
-            # Add missing columns with 0 (for unseen categories)
-            for col in self.feature_names:
-                if col not in input_data.columns:
-                    input_data[col] = 0
-            
-            input_data = input_data[self.feature_names]
-            
+            if list(input_data.columns) != self.feature_names:
+                raise ValueError("Incompatible feature schema")
             return input_data
             
-        except Exception as e:
-            print(f"[LoanPredictor] Preprocessing error: {e}")
-            import traceback
-            traceback.print_exc()
-            raise ValueError(f"Error preprocessing loan data: {e}")
-    
+        except Exception:
+            raise ValueError("Invalid loan features") from None
+
     def predict(self, loan_data: Dict[str, Any]) -> Dict[str, Any]:
         """Return a planning score for features in INR. No automatic decision."""
         # Keep the offline compatibility adapter aligned with the API.

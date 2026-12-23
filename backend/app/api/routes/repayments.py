@@ -1,4 +1,8 @@
 from uuid import UUID
+from datetime import datetime, timezone
+from sqlalchemy import func
+from app.disbursement import business_date
+from app.services.emi_schedule import money
 from fastapi import Query
 from app import lifecycle
 from app.services.repayment_settlement import settle
@@ -20,6 +24,23 @@ from app import schemas
 router = APIRouter()
 
 
+def _today():
+    return business_date(datetime.now(timezone.utc))
+
+
+def _status(row, today):
+    if row.payment_status in ("DUE", "OVERDUE") and row.due_date:
+        return "OVERDUE" if row.due_date < today else "DUE"
+    return row.payment_status
+
+
+def _require_simulation():
+    from app.core.runtime import settings
+    if settings.environment not in ("development", "test"):
+        raise HTTPException(403, "Simulated settlement is disabled in production")
+
+
+
 @router.get("/repayments/me")
 async def get_my_repayments(
     user: models.User = Depends(auth.get_current_user),
@@ -36,13 +57,14 @@ async def get_my_repayments(
     result = await db.execute(query)
     repayments = result.scalars().all()
 
+    today = _today()
     return [{
         "id": str(r.id),
         "application_id": str(r.application_id),
         "emi_number": r.emi_number,
         "due_date": r.due_date.isoformat(),
         "emi_amount": r.emi_amount,
-        "payment_status": r.payment_status,
+        "payment_status": _status(r, today),
         "payment_date": r.payment_date.isoformat() if r.payment_date else None,
         "payment_amount": r.payment_amount,
         "payment_reference": r.payment_reference,
@@ -57,12 +79,13 @@ async def make_emi_payment(
     db: AsyncSession = Depends(database.get_db),
     idempotency_key: Annotated[Optional[str], Header(alias="Idempotency-Key")] = None,
 ):
+    _require_simulation()
     return await settle(db, user.id, repayment_data, idempotency_key)
 
 
 @router.get("/admin/repayments")
 async def get_all_repayments(
-    current_admin = Depends(auth.get_current_admin),
+    current_admin = Depends(auth.require_permission("finance.read")),
     db: AsyncSession = Depends(database.get_db),
     page_size: Optional[int] = Query(None, ge=1, le=500),
     after_id: Optional[UUID] = None,
@@ -73,7 +96,8 @@ async def get_all_repayments(
     first), then the unpaid ones by due date. Supply page_size for stable ID pagination.
     """
     query = (
-        select(models.Repayment, models.LoanApplication, models.User)
+        select(models.Repayment, models.User.first_name, models.User.last_name,
+               models.User.customer_id, models.User.mobile_number, models.User.id.label("user_id"))
         .join(models.LoanApplication, models.Repayment.application_id == models.LoanApplication.id)
         .join(models.User, models.LoanApplication.user_id == models.User.id)
     )
@@ -92,26 +116,27 @@ async def get_all_repayments(
     result = await db.execute(query)
     rows = result.all()
 
+    today = _today()
     return [{
         "id": str(r.id),
         "application_id": str(r.application_id),
-        "user_id": str(u.id),
-        "customer_name": f"{u.first_name} {u.last_name}",
-        "customer_id": u.customer_id,
-        "mobile_number": u.mobile_number,
+        "user_id": str(user_id),
+        "customer_name": f"{first_name} {last_name}",
+        "customer_id": customer_id,
+        "mobile_number": mobile_number,
         "emi_number": r.emi_number,
         "emi_amount": r.emi_amount,
         "payment_amount": r.payment_amount,
-        "payment_status": r.payment_status,
+        "payment_status": _status(r, today),
         "payment_method": r.payment_method,
         "payment_reference": r.payment_reference,
         "payment_date": r.payment_date.isoformat() if r.payment_date else None,
         "due_date": r.due_date.isoformat() if r.due_date else None,
         # The names the admin portal's EMI tracking page reads (src/lib/api.ts getRepayments).
         "amount": r.payment_amount if r.payment_status == "PAID" and r.payment_amount is not None else r.emi_amount,
-        "status": r.payment_status,
+        "status": _status(r, today),
         "paid_at": r.payment_date.isoformat() if r.payment_date else None,
-    } for r, app, u in rows]
+    } for r, first_name, last_name, customer_id, mobile_number, user_id in rows]
 
 
 @router.get("/repayments/upcoming", response_model=List[schemas.UpcomingEMIResponse])
@@ -122,41 +147,30 @@ async def get_upcoming_emis(
     """Get upcoming EMIs for current user - returns empty if not logged in"""
     if current_user is None:
         return []
-    from datetime import date as date_type
-
-    # Get all applications for user
-    app_query = select(models.LoanApplication).where(
-        models.LoanApplication.user_id == current_user.id
+    loan, emi = models.LoanApplication, models.Repayment
+    ranked = (
+        select(loan.id.label("loan_id"), loan.loan_purpose, emi.emi_number,
+               emi.due_date, emi.emi_amount,
+               func.row_number().over(
+                   partition_by=emi.application_id,
+                   order_by=(emi.due_date, emi.emi_number, emi.id),
+               ).label("position"))
+        .join(emi, emi.application_id == loan.id)
+        .where(loan.user_id == current_user.id, emi.payment_status.in_(("DUE", "OVERDUE")))
+        .subquery()
     )
-    app_result = await db.execute(app_query)
-    applications = app_result.scalars().all()
-
-    upcoming = []
-    today = date_type.today()
-
-    for app in applications:
-        # Get next due EMI
-        rep_query = select(models.Repayment).where(
-            models.Repayment.application_id == app.id,
-            models.Repayment.payment_status.in_(["DUE", "OVERDUE"])
-        ).order_by(models.Repayment.due_date).limit(1)
-
-        rep_result = await db.execute(rep_query)
-        next_emi = rep_result.scalars().first()
-
-        if next_emi:
-            days_until = (next_emi.due_date - today).days
-            upcoming.append(schemas.UpcomingEMIResponse(
-                application_id=app.id,
-                loan_type=app.loan_purpose or "Personal Loan",
-                emi_number=next_emi.emi_number,
-                due_date=next_emi.due_date,
-                emi_amount=next_emi.emi_amount,
-                days_until_due=days_until,
-                is_overdue=days_until < 0
-            ))
-
-    return upcoming
+    rows = await db.execute(select(ranked).where(ranked.c.position == 1)
+                            .order_by(ranked.c.due_date, ranked.c.loan_id))
+    today = _today()
+    return [schemas.UpcomingEMIResponse(
+        application_id=row.loan_id,
+        loan_type=row.loan_purpose or "Personal Loan",
+        emi_number=row.emi_number,
+        due_date=row.due_date,
+        emi_amount=row.emi_amount,
+        days_until_due=(row.due_date - today).days,
+        is_overdue=row.due_date < today,
+    ) for row in rows]
 
 
 @router.get("/repayments/{application_id}", response_model=schemas.EMIScheduleResponse)
@@ -214,7 +228,8 @@ async def get_emi_schedule(
 
     # Build response
     paid_count = sum(1 for r in repayments if r.payment_status == "PAID")
-    overdue_count = sum(1 for r in repayments if r.payment_status == "OVERDUE")
+    today = _today()
+    overdue_count = sum(1 for r in repayments if _status(r, today) == "OVERDUE")
     pending_count = len(repayments) - paid_count
 
     # Find next due EMI
@@ -223,8 +238,8 @@ async def get_emi_schedule(
     # The stored instalments' figures once there is a schedule, the prediction's before.
     if repayments:
         monthly_emi = repayments[0].emi_amount
-        total_interest = round(sum(r.interest_component for r in repayments), 2)
-        total_repayment = round(sum(r.emi_amount for r in repayments), 2)
+        total_interest = sum(money(r.interest_component) for r in repayments)
+        total_repayment = sum(money(r.emi_amount) for r in repayments)
     else:
         monthly_emi = prediction.emi
         total_interest = prediction.total_interest
@@ -238,7 +253,8 @@ async def get_emi_schedule(
         monthly_emi=monthly_emi,
         total_interest=total_interest,
         total_repayment=total_repayment,
-        schedule=[schemas.RepaymentResponse.model_validate(r) for r in repayments],
+        schedule=[schemas.RepaymentResponse.model_validate(r).model_copy(
+            update={"payment_status": _status(r, today)}) for r in repayments],
         paid_emis=paid_count,
         pending_emis=pending_count,
         overdue_emis=overdue_count,
@@ -254,6 +270,7 @@ async def make_payment(
     db: AsyncSession = Depends(database.get_db),
     idempotency_key: Annotated[Optional[str], Header(alias="Idempotency-Key")] = None,
 ):
+    _require_simulation()
     return await settle(db, current_user.id, payment, idempotency_key)
 
 
@@ -261,7 +278,7 @@ async def make_payment(
 async def initiate_payment(
     application_id: str,
     payment_method: str = "razorpay",
-    admin = Depends(auth.require_admin()),
+    admin = Depends(auth.require_permission("finance.disburse", fresh=True)),
     db: AsyncSession = Depends(database.get_db)
 ):
     """
@@ -274,7 +291,8 @@ async def initiate_payment(
         raise HTTPException(403, "Payment gateway test mode is disabled in production")
     from uuid import UUID as PyUUID
     from app.services.external_services import initiate_payment_razorpay, initiate_payment_stripe
-    import random
+    from app import disbursement as payout
+    from app.services.audit import log_audit
 
     try:
         app_uuid = PyUUID(application_id)
@@ -292,38 +310,45 @@ async def initiate_payment(
         raise HTTPException(status_code=404, detail="Application not found")
 
     application, user = row
-    await lifecycle.lock_status(db, application)
-    prior = await db.scalar(select(models.Disbursement.id).where(
-        models.Disbursement.application_id == app_uuid, models.Disbursement.status != "FAILED"))
-    if prior is not None:
-        raise HTTPException(409, "A payment has already been initiated for this application.")
-    amount = application.loan_amount or 100000
+    await db.refresh(application, with_for_update=True)
+    if application.user_id != user.id:
+        raise HTTPException(409, "Application owner changed")
+    evaluation = await payout.evaluate(db, application, lock=True)
+    if not evaluation.can_disburse:
+        raise payout.DisbursementBlocked(evaluation)
+    method = payment_method.lower()
+    if method not in ("razorpay", "stripe"):
+        raise HTTPException(400, "Method must be 'razorpay' or 'stripe'")
+    amount = evaluation.terms.net_amount
     customer_name = f"{user.first_name or ''} {user.last_name or ''}".strip() or "Customer"
-    order_id = f"LOAN_{str(app_uuid)[:8].upper()}"
+    email, phone = user.email or "test@example.com", user.mobile_number or "9999999999"
+    # Commit a unique reservation before external I/O. An uncertain response
+    # must block another attempt until reconciled, even after a process crash.
+    record = models.Disbursement(application_id=app_uuid, user_id=user.id, amount=float(amount),
+                                 processed_by=admin.id, status="PROCESSING")
+    db.add(record)
+    await db.flush()
+    record_id, admin_id = record.id, admin.id
+    order_id = f"LOAN_{record_id.hex}"
+    await log_audit(db, admin_id, "TEST_PAYMENT_RESERVED", "disbursement", record_id,
+                    "Test gateway attempt reserved", metadata={"method": method}, actor_type="admin")
+    await db.commit()
 
-    if payment_method.lower() == "razorpay":
-        payment_result = await initiate_payment_razorpay(
-            amount, customer_name, user.email or "test@example.com",
-            user.mobile_number or "9999999999", order_id
-        )
-    elif payment_method.lower() == "stripe":
-        payment_result = await initiate_payment_stripe(
-            amount, user.email or "test@example.com", f"Loan - {order_id}"
-        )
+    if method == "razorpay":
+        payment_result = await initiate_payment_razorpay(amount, customer_name, email, phone, order_id)
     else:
-        raise HTTPException(status_code=400, detail="Method must be 'razorpay' or 'stripe'")
+        payment_result = await initiate_payment_stripe(amount, email, f"Loan - {order_id}")
 
-    if payment_result.get("success"):
-        disbursement = models.Disbursement(
-            application_id=app_uuid,
-            user_id=user.id,
-            amount=amount,
-            transaction_ref=payment_result.get("payment_id"),
-            payment_method=payment_method,
-            status="INITIATED"
-        )
-        db.add(disbursement)
+    if (payment_result.get("success") and payment_result.get("payment_id")
+            and payment_result.get("service") != "Mock Payment Gateway"):
+        record = await db.get(models.Disbursement, record_id, with_for_update=True, populate_existing=True)
+        if record is None or record.status != "PROCESSING":
+            raise HTTPException(409, "Reconcile the gateway attempt before proceeding")
+        record.transaction_ref = payment_result["payment_id"]
+        record.status = "INITIATED"
+        await log_audit(db, admin_id, "TEST_PAYMENT_INITIATED", "disbursement", record_id,
+                        "Test gateway acknowledged attempt", actor_type="admin")
         await db.commit()
-        payment_result["disbursement_id"] = str(disbursement.id)
-
-    return payment_result
+        payment_result["disbursement_id"] = str(record_id)
+        return payment_result
+    raise HTTPException(502, f"Gateway outcome unconfirmed. Reconcile attempt {record_id} before retrying.")

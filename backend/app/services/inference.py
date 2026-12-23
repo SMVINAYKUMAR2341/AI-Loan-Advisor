@@ -3,8 +3,11 @@ from app.services.private_compute import Prediction, invoke
 from app.core.runtime import settings
 from app.services.capacity import PredictionGate, analyze
 
-gate = PredictionGate(settings.prediction_max_concurrency, settings.prediction_max_waiting,
-                      settings.prediction_queue_timeout_seconds, settings.prediction_execution_timeout_seconds)
+small = os.getenv("LOAN_SMALL_INSTANCE") == "1"
+gate = PredictionGate(1 if small else settings.prediction_max_concurrency,
+                      99 if small else settings.prediction_max_waiting,
+                      60 if small else settings.prediction_queue_timeout_seconds,
+                      settings.prediction_execution_timeout_seconds)
 run_prediction_with_backpressure = gate.run
 
 

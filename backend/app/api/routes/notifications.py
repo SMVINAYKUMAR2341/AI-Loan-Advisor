@@ -63,7 +63,10 @@ async def get_all_notifications(
     Get all notifications sent by admin for management view.
     """
     query = (
-        select(models.Notification, models.User)
+        select(models.Notification.id, models.Notification.user_id, models.Notification.type,
+               models.Notification.trigger, models.Notification.message, models.Notification.status,
+               models.Notification.sent_at, models.User.first_name, models.User.last_name,
+               models.User.customer_id)
         .join(models.User, models.Notification.user_id == models.User.id)
         .order_by(models.Notification.sent_at.desc())
         .limit(100)
@@ -74,14 +77,14 @@ async def get_all_notifications(
     return [{
         "id": str(n.id),
         "user_id": str(n.user_id),
-        "customer_name": f"{u.first_name} {u.last_name}",
-        "customer_id": u.customer_id,
+        "customer_name": f"{n.first_name} {n.last_name}",
+        "customer_id": n.customer_id,
         "type": n.type,
         "trigger": n.trigger,
         "message": n.message,
         "status": n.status,
         "sent_at": n.sent_at.isoformat() if n.sent_at else None
-    } for n, u in rows]
+    } for n in rows]
 
 
 @router.post("/admin/notifications/bulk-reminders")

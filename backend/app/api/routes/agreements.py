@@ -1,5 +1,6 @@
 from starlette.concurrency import run_in_threadpool
 from app import lifecycle
+from cryptography.fernet import InvalidToken
 from app.services import agreement_evidence as evidence
 from app.core.crypto import open_document, seal_document
 from app.services import underwriting
@@ -28,6 +29,15 @@ def private(response: Response):
 router = APIRouter(dependencies=[Depends(private)])
 
 
+async def agreement_officer(admin=Depends(auth.get_current_review_officer)):
+    if not auth.has_permission(admin, "agreements.sign"):
+        raise HTTPException(403, "Agreement permission required")
+    return admin
+
+
+
+
+
 @router.get("/kyc/{application_id}/agreement")
 async def get_loan_agreement(
     application_id: str,
@@ -45,7 +55,8 @@ async def get_loan_agreement(
     await lifecycle.lock_status(db, application)
     # Check if agreement already exists
     agree_query = select(models.LoanAgreement).where(
-        models.LoanAgreement.application_id == application.id
+        models.LoanAgreement.application_id == application.id,
+        models.LoanAgreement.user_id == application.user_id,
     )
     agree_result = await db.execute(agree_query)
     agreement = agree_result.scalars().first()
@@ -104,6 +115,9 @@ async def get_loan_agreement(
             db, application, actor_type="customer", actor_id=current_user.id,
             trigger="agreement_created", details={"agreement_id": agreement.id},
         )
+        await log_audit(db, current_user.id, "AGREEMENT_ISSUED", entity_type="loan_agreement",
+                        entity_id=agreement.id, actor_type="customer",
+                        metadata={"version": agreement.agreement_version})
         await db.commit()
         await db.refresh(agreement)
 
@@ -291,6 +305,26 @@ async def generate_professional_agreement_pdf(agreement: models.LoanAgreement, b
     )
 
 
+def artifact_bytes(agreement, value, magic):
+    """Only historical pre-v4 records may contain raw PDF/PNG bytes."""
+    if not agreement.agreement_version.startswith("v4.") and value.startswith(magic):
+        return value
+    try:
+        return open_document(value)
+    except InvalidToken:
+        raise HTTPException(409, "Agreement integrity check failed") from None
+
+
+async def audited_download(db, agreement, borrower_name, actor, actor_type):
+    response = await _serve_agreement_pdf(db, agreement, borrower_name)
+    await log_audit(db, actor.id, "AGREEMENT_DOWNLOAD", entity_type="loan_agreement",
+                    entity_id=agreement.id, actor_type=actor_type,
+                    metadata={"version": agreement.agreement_version,
+                              "pdf_sha256": response.headers["X-Content-SHA256"]})
+    await db.commit()
+    return response
+
+
 async def _serve_agreement_pdf(db: AsyncSession, agreement: models.LoanAgreement, borrower_name: str) -> Response:
     """Return frozen PDF bytes for signed agreements (freezing legacy ones once), or a draft for unsigned."""
     from app.agreements import render_agreement_pdf, sha256_hex
@@ -303,16 +337,23 @@ async def _serve_agreement_pdf(db: AsyncSession, agreement: models.LoanAgreement
         ).scalars().first()
         if artifact is None and agreement.agreement_version in ("v2.0", "v3.0", "v4.0", "v4.1", "v4.2", "v4.3"):
             raise HTTPException(status_code=409, detail="Signed agreement file missing")
+        data = None
+        if artifact is not None:
+            data = artifact_bytes(agreement, artifact.pdf_bytes, b"%PDF-")
+            if artifact.application_id != agreement.application_id or sha256_hex(data) != artifact.pdf_sha256:
+                raise HTTPException(409, "Agreement integrity check failed")
         if agreement.agreement_version in ("v4.0", "v4.1", "v4.2", "v4.3"):
-            final = await evidence.final_copy(db, agreement.id)
+            final = await db.get(models.CountersignedAgreement, agreement.id)
             if final:
-                return Response(content=final[0], media_type="application/pdf", headers={
+                if final.borrower_sha256 != artifact.pdf_sha256:
+                    raise HTTPException(409, "Agreement parent mismatch")
+                try:
+                    data, digest = await evidence.final_copy(db, agreement.id)
+                except InvalidToken:
+                    raise HTTPException(409, "Countersignature integrity check failed") from None
+                return Response(content=data, media_type="application/pdf", headers={
                     "Content-Disposition": f"attachment; filename=LoanAgreement_{agreement.id.hex[:8]}.pdf",
-                    "Cache-Control": "private, no-store", "X-Content-SHA256": final[1]})
-        data = (open_document(artifact.pdf_bytes) if agreement.agreement_version in ("v4.0", "v4.1", "v4.2", "v4.3")
-                else artifact.pdf_bytes if artifact else None)
-        if artifact is not None and sha256_hex(data) != artifact.pdf_sha256:
-            raise HTTPException(status_code=409, detail="Agreement integrity check failed")
+                    "Cache-Control": "private, no-store", "X-Content-SHA256": digest})
         if artifact is None:
             pdf_bytes = await run_in_threadpool(render_agreement_pdf, agreement, borrower_name, signature_png=None)
             pdf_hash = sha256_hex(pdf_bytes)
@@ -320,13 +361,13 @@ async def _serve_agreement_pdf(db: AsyncSession, agreement: models.LoanAgreement
                 agreement_id=agreement.id,
                 application_id=agreement.application_id,
                 signature_png=None,
-                pdf_bytes=pdf_bytes,
+                pdf_bytes=seal_document(pdf_bytes),
                 pdf_sha256=pdf_hash,
             )
             db.add(artifact)
-            await db.commit()
+            data = pdf_bytes
         return Response(
-            content=data if data is not None else artifact.pdf_bytes,
+            content=data,
             media_type="application/pdf",
             headers={
                 "Content-Disposition": f"attachment; filename=LoanAgreement_{agreement.id.hex[:8]}.pdf",
@@ -361,20 +402,21 @@ async def download_loan_agreement(
     )
 
     agree_query = select(models.LoanAgreement).where(
-        models.LoanAgreement.application_id == application.id
+        models.LoanAgreement.application_id == application.id,
+        models.LoanAgreement.user_id == application.user_id,
     )
     agreement = (await db.execute(agree_query)).scalars().first()
     if not agreement:
         raise HTTPException(status_code=400, detail="Agreement not found. Please view it first to generate.")
 
     borrower_name = f"{current_user.first_name or ''} {current_user.last_name or ''}".strip() or current_user.email
-    return await _serve_agreement_pdf(db, agreement, borrower_name)
+    return await audited_download(db, agreement, borrower_name, current_user, "customer")
 
 
 @router.get("/admin/applications/{application_id}/agreement/download")
 async def admin_download_loan_agreement(
     application_id: str,
-    current_admin: models.AdminUser = Depends(auth.get_current_review_officer),
+    current_admin: models.AdminUser = Depends(agreement_officer),
     db: AsyncSession = Depends(database.get_db)
 ):
     """Admin endpoint to download the Loan Agreement PDF (frozen bytes when signed)."""
@@ -387,14 +429,15 @@ async def admin_download_loan_agreement(
         raise HTTPException(status_code=404, detail="Application not found")
 
     agree_query = select(models.LoanAgreement).where(
-        models.LoanAgreement.application_id == application.id
+        models.LoanAgreement.application_id == application.id,
+        models.LoanAgreement.user_id == application.user_id,
     )
     agreement = (await db.execute(agree_query)).scalars().first()
     if not agreement:
         raise HTTPException(status_code=404, detail="Agreement not found")
 
     borrower_name = f"{application.user.first_name or ''} {application.user.last_name or ''}".strip() or application.user.email
-    return await _serve_agreement_pdf(db, agreement, borrower_name)
+    return await audited_download(db, agreement, borrower_name, current_admin, "admin")
 
 
 @router.post("/kyc/{application_id}/agreement/sign")
@@ -402,7 +445,7 @@ async def sign_loan_agreement(
     application_id: str,
     sign_data: schemas.AgreementSignRequest,
     request: Request,
-    current_user: models.User = Depends(auth.get_current_user),
+    current_user: models.User = Depends(auth.require_fresh_auth),
     db: AsyncSession = Depends(database.get_db)
 ):
     """Sign the loan agreement with a drawn PNG signature and freeze the PDF artifact."""
@@ -421,7 +464,8 @@ async def sign_loan_agreement(
         raise HTTPException(status_code=400, detail="You must check the consent checkbox to sign")
 
     agree_query = select(models.LoanAgreement).where(
-        models.LoanAgreement.application_id == application.id
+        models.LoanAgreement.application_id == application.id,
+        models.LoanAgreement.user_id == application.user_id,
     )
     agreement = (await db.execute(agree_query)).scalars().first()
     if not agreement:
@@ -430,15 +474,20 @@ async def sign_loan_agreement(
     if agreement.consent_given or (agreement.status or "").upper() == "SIGNED":
         raise HTTPException(status_code=409, detail="Agreement already signed")
 
-    sig_bytes = validate_signature_png(sign_data.signature_png)
+    from app.term_packet import CONSENT
+    consent = sign_data.consent_text_acknowledged
+    if not consent.strip() or len(consent) > 8192 or (
+        agreement.agreement_version in ("v3.0", "v4.0", "v4.1", "v4.2", "v4.3") and consent != CONSENT
+    ):
+        raise HTTPException(409, "Review the current agreement and consent statement")
+    sig_bytes = await run_in_threadpool(validate_signature_png, sign_data.signature_png)
 
     ip = device_utils.get_client_ip(request)
     ip_hash = device_utils.hash_ip(ip)
     now_utc = datetime.now(timezone.utc)
 
     agreement.consent_given = True
-    from app.term_packet import CONSENT
-    agreement.consent_checkbox_text = CONSENT if agreement.agreement_version in ("v3.0", "v4.0", "v4.1", "v4.2", "v4.3") else sign_data.consent_text_acknowledged
+    agreement.consent_checkbox_text = consent
     agreement.signed_at = now_utc
     agreement.ip_address_hash = ip_hash
     agreement.user_agent = request.headers.get("User-Agent", "")
@@ -453,8 +502,8 @@ async def sign_loan_agreement(
     artifact = models.AgreementArtifact(
         agreement_id=agreement.id,
         application_id=application.id,
-        signature_png=seal_document(sig_bytes) if agreement.agreement_version in ("v4.0", "v4.1", "v4.2", "v4.3") else sig_bytes,
-        pdf_bytes=seal_document(pdf_bytes) if agreement.agreement_version in ("v4.0", "v4.1", "v4.2", "v4.3") else pdf_bytes,
+        signature_png=seal_document(sig_bytes),
+        pdf_bytes=seal_document(pdf_bytes),
         pdf_sha256=pdf_hash,
     )
     db.add(artifact)
@@ -469,7 +518,8 @@ async def sign_loan_agreement(
         entity_type="loan_agreement",
         entity_id=agreement.id,
         description="Loan agreement signed digitally with drawn signature",
-        metadata={"pdf_sha256": pdf_hash},
+        metadata={"pdf_sha256": pdf_hash, "version": agreement.agreement_version,
+                  "consent_sha256": sha256_hex(consent.encode()), "signed_at": now_utc.isoformat()},
         request=request,
         actor_type="customer",
     )
@@ -490,7 +540,7 @@ async def sign_loan_agreement(
 @router.get("/admin/applications/{application_id}/agreement")
 async def get_admin_application_agreement(
     application_id: str,
-    admin = Depends(auth.get_current_review_officer),
+    admin = Depends(agreement_officer),
     db: AsyncSession = Depends(database.get_db)
 ):
     """Get signed loan agreement for an application"""
@@ -499,7 +549,9 @@ async def get_admin_application_agreement(
     # Fetch agreement
     query = (
         select(models.LoanAgreement)
-        .where(models.LoanAgreement.application_id == application_id)
+        .join(models.LoanApplication, models.LoanApplication.id == models.LoanAgreement.application_id)
+        .where(models.LoanAgreement.application_id == application_id,
+               models.LoanAgreement.user_id == models.LoanApplication.user_id)
     )
     result = await db.execute(query)
     agreement = result.scalars().first()
@@ -514,13 +566,16 @@ async def get_admin_application_agreement(
         )
     ).scalars().first()
     final = await db.get(models.CountersignedAgreement, agreement.id)
+    if artifact and artifact.application_id != agreement.application_id:
+        raise HTTPException(409, "Agreement mismatch")
+    ink = artifact_bytes(agreement, artifact.signature_png, b"\x89PNG\r\n\x1a\n") if artifact and artifact.signature_png else None
     sig_data_url = (
-        f"data:image/png;base64,{base64.b64encode(open_document(artifact.signature_png) if agreement.agreement_version in ('v4.0', 'v4.1', 'v4.2', 'v4.3') else artifact.signature_png).decode('ascii')}"
+        f"data:image/png;base64,{base64.b64encode(ink).decode('ascii')}"
         if artifact and artifact.signature_png
         else None
     )
 
-    return {
+    result = {
         "id": str(agreement.id),
         "application_id": str(agreement.application_id),
         "agreement_version": agreement.agreement_version,
@@ -539,3 +594,7 @@ async def get_admin_application_agreement(
         "signature_png": sig_data_url,
         "status": agreement.status
     }
+    await log_audit(db, admin.id, "AGREEMENT_VIEW", entity_type="loan_agreement",
+                    entity_id=agreement.id, actor_type="admin")
+    await db.commit()
+    return result

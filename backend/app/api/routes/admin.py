@@ -1,4 +1,5 @@
 from app import aggregates
+from app.services.review_scope import visible_case
 from app.services.affordability import obligations
 from app import lifecycle
 from app.core.runtime import logger
@@ -11,11 +12,14 @@ from fastapi import status
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
-from typing import Optional
+from typing import Annotated, Optional
+from fastapi import Query
 from uuid import UUID
 from app.core import auth
 from app import database
-from app import models
+from app import models, schemas
+from app.services.audit import log_audit
+from fastapi import Body, Request
 
 
 router = APIRouter()
@@ -38,7 +42,7 @@ def _review_metrics(application, prediction):
 
 @router.get("/admin/profile")
 async def get_admin_profile(
-    current_user: models.AdminUser = Depends(auth.get_current_admin)
+    current_user: models.AdminUser = Depends(auth.authenticated_staff)
 ):
     """
     Get current admin user's profile information.
@@ -52,6 +56,8 @@ async def get_admin_profile(
         "last_name": current_user.last_name,
         "department": current_user.department,
         "designation": current_user.designation,
+        "permissions": sorted(p for p in auth.ROLE_PERMISSIONS[auth.staff_role(current_user)]
+                              if auth.has_permission(current_user, p)),
         "role": "bank_officer",
         "created_at": current_user.created_at.isoformat() if current_user.created_at else None
     }
@@ -59,58 +65,56 @@ async def get_admin_profile(
 
 @router.put("/admin/profile")
 async def update_admin_profile(
-    first_name: Optional[str] = None,
-    last_name: Optional[str] = None,
-    email: Optional[str] = None,
-    current_user: models.AdminUser = Depends(auth.get_current_admin),
+    body: schemas.AdminProfileUpdate,
+    current_user: models.AdminUser = Depends(auth.staff_self_write),
     db: AsyncSession = Depends(database.get_db)
 ):
-    """
-    Update admin user's profile fields.
-    """
-    if first_name:
-        current_user.first_name = first_name
-    if last_name:
-        current_user.last_name = last_name
-    if email:
-        current_user.email = email
-
-    await db.commit()
-    await db.refresh(current_user)
-
+    for field, value in body.model_dump(exclude_none=True).items():
+        setattr(current_user, field, value)
+    try:
+        await db.flush()
+        await log_audit(db, current_user.id, models.AuditAction.PROFILE_UPDATED, actor_type="admin")
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()
+        raise HTTPException(409, "Profile update conflicts with an existing account") from None
     return {"message": "Profile updated successfully"}
 
 
 @router.put("/admin/change-password")
 async def change_admin_password(
-    current_password: str,
-    new_password: str,
-    current_user: models.AdminUser = Depends(auth.get_current_admin),
-    db: AsyncSession = Depends(database.get_db)
+    current_password: Annotated[str, Body()],
+    new_password: Annotated[str, Body(min_length=8)],
+    current_user: models.AdminUser = Depends(auth.staff_self_write),
+    db: AsyncSession = Depends(database.get_db),
+    request: Request = None
 ):
     """
     Change admin user's password. Requires current password verification.
     """
     # Verify current password
-    if not auth.verify_password(current_password, current_user.password_hash):
+    if not await auth.credential_work(auth.verify_password, current_password, current_user.password_hash):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Current password is incorrect"
         )
 
     # Hash and set new password
-    current_user.password_hash = auth.get_password_hash(new_password)
+    current_user.password_hash = await auth.credential_work(auth.get_password_hash, new_password)
+    if request is not None:
+        await log_audit(db, current_user.id, "PASSWORD_CHANGED", request=request, actor_type="admin")
     await db.commit()
 
-    return {"message": "Password changed successfully"}
+    return {"message": "Password changed successfully. Sign in again."}
 
 
 @router.put("/admin/change-pin")
 async def change_admin_pin(
-    current_pin: str,
-    new_pin: str,
-    current_user: models.AdminUser = Depends(auth.get_current_admin),
-    db: AsyncSession = Depends(database.get_db)
+    current_pin: Annotated[str, Body()],
+    new_pin: Annotated[str, Body(pattern=r"^[0-9]{6}$")],
+    current_user: models.AdminUser = Depends(auth.staff_self_write),
+    db: AsyncSession = Depends(database.get_db),
+    request: Request = None
 ):
     """
     Change admin user's 6-digit PIN. Requires current PIN verification.
@@ -122,7 +126,7 @@ async def change_admin_pin(
             detail="No PIN set for this account"
         )
 
-    if not auth.verify_password(current_pin, current_user.pin_hash):
+    if not await auth.credential_work(auth.verify_password, current_pin, current_user.pin_hash):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Current PIN is incorrect"
@@ -136,10 +140,12 @@ async def change_admin_pin(
         )
 
     # Hash and set new PIN
-    current_user.pin_hash = auth.get_password_hash(new_pin)
+    current_user.pin_hash = await auth.credential_work(auth.get_password_hash, new_pin)
+    if request is not None:
+        await log_audit(db, current_user.id, "PIN_CHANGED", request=request, actor_type="admin")
     await db.commit()
 
-    return {"message": "PIN changed successfully"}
+    return {"message": "PIN changed successfully. Sign in again."}
 
 
 @router.put("/admin/applications/{application_id}/decision")
@@ -747,7 +753,9 @@ async def get_admin_dashboard_stats(
 @router.get("/admin/applications")
 async def get_all_applications(
     status: str = None,
-    admin = Depends(auth.require_admin()),
+    limit: Annotated[int, Query(ge=1, le=100)] = 100,
+    cursor: UUID | None = None,
+    admin = Depends(auth.require_permission("loans.read")),
     db: AsyncSession = Depends(database.get_db)
 ):
     """Get all loan applications with optional status filter.
@@ -760,9 +768,19 @@ async def get_all_applications(
         select(models.LoanApplication, models.LoanPrediction, models.User)
         .outerjoin(models.LoanPrediction, models.LoanApplication.id == models.LoanPrediction.application_id)
         .join(models.User, models.LoanApplication.user_id == models.User.id)
-        .order_by(models.LoanApplication.created_at.desc())
+        .order_by(models.LoanApplication.created_at.desc(), models.LoanApplication.id.desc())
+        .limit(limit)
     )
 
+    if cursor is not None:
+        from sqlalchemy import tuple_
+        from sqlalchemy.orm import aliased
+        app = models.LoanApplication
+        anchor = aliased(app)
+        boundary = select(anchor.created_at, anchor.id).where(anchor.id == cursor)
+        query = query.where(tuple_(app.created_at, app.id) < boundary.scalar_subquery())
+
+    query = query.where(visible_case(admin.id))
     if status:
         query = query.where(lifecycle.status_filter(models.LoanApplication.lifecycle_status, status))
 
@@ -848,13 +866,23 @@ async def get_application_details(
 
 @router.get("/admin/customers")
 async def get_all_customers(
-    admin = Depends(auth.require_admin()),
-    db: AsyncSession = Depends(database.get_db)
+    admin = Depends(auth.require_permission("loans.read")),
+    db: AsyncSession = Depends(database.get_db),
+    limit: Annotated[Optional[int], Query(ge=1, le=250)] = None,
+    offset: Annotated[int, Query(ge=0)] = 0,
 ):
-    """Get all customers"""
-    query = select(models.User).where(models.User.role == "customer").order_by(models.User.created_at.desc())
-    result = await db.execute(query)
-    users = result.scalars().all()
+    """Legacy clients consume the full directory. New clients can request pages."""
+    user = models.User
+    query = (
+        select(user.id, user.customer_id, user.first_name, user.last_name,
+               user.mobile_number, user.email, user.kyc_verified, user.created_at)
+        .where(user.role == "customer", user.id.in_(
+            select(models.LoanApplication.user_id).where(visible_case(admin.id))))
+        .order_by(user.created_at.desc(), user.id.desc())
+        .offset(offset)
+        .limit(limit)
+    )
+    users = await db.execute(query)
 
     return [{
         "id": str(u.id),

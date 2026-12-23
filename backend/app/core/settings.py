@@ -13,6 +13,7 @@ never include their values.
 This module must not import ``database``, ``auth`` or ``main``.
 """
 
+import os
 import re
 from functools import lru_cache
 from pathlib import Path
@@ -30,7 +31,7 @@ from pydantic import (
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 BACKEND_DIR = Path(__file__).resolve().parents[2]
-ENV_FILE = BACKEND_DIR / ".env"
+ENV_FILE = None if os.getenv("LOAN_DISABLE_DOTENV") == "1" else BACKEND_DIR / ".env"
 
 JWT_SECRET_MIN_LENGTH = 32
 
@@ -194,6 +195,7 @@ class Settings(DatabaseSettings):
     """Every backend setting. ``create_app()`` (today ``main.py``) builds it first."""
 
     environment: Literal["development", "test", "production"] = "development"
+    schema_managed_externally: bool = False
 
     # Authentication. SECRET_KEY is the old name from .env.example. It is read only to
     # explain the rename and is never used as a key.

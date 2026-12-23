@@ -6,7 +6,7 @@ from fastapi import HTTPException
 from fastapi import Request
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
-from sqlalchemy.sql import func
+from sqlalchemy.sql import func, true
 from typing import Optional
 from app.core import auth
 from app import database
@@ -60,6 +60,75 @@ async def get_all_activity(
         ],
         "total_events": len(events)
     }
+
+
+@router.get("/activity/dashboard")
+async def get_activity_dashboard(
+    current_user: models.User = Depends(auth.get_current_user),
+    db: AsyncSession = Depends(database.get_db)
+):
+    """
+    Get activity dashboard with categorized recent events.
+    Shows overview of all activity categories.
+    """
+    try:
+        categories = [
+            models.EventCategory.SECURITY,
+            models.EventCategory.LOAN,
+            models.EventCategory.KYC,
+            models.EventCategory.PAYMENT,
+            models.EventCategory.PROFILE
+        ]
+
+        dashboard = {category.lower(): {"total": 0, "recent": []} for category in categories}
+        event = models.AuditEvent
+        scope = (event.actor_type == "customer", event.actor_id == current_user.id)
+        newest = (event.occurred_at.desc(), event.seq.desc())
+        ranked = select(
+            event.category, event.action, event.description, event.severity, event.occurred_at,
+            func.count().over(partition_by=event.category).label("total"),
+            func.row_number().over(partition_by=event.category, order_by=newest).label("position"),
+        ).where(*scope, event.category.in_(categories)).subquery()
+        recent = select(ranked).where(ranked.c.position <= 5).order_by(
+            ranked.c.category, ranked.c.position
+        )
+        for row in await db.execute(recent):
+            bucket = dashboard[row.category.lower()]
+            bucket["total"] = row.total
+            bucket["recent"].append({
+                "action": row.action,
+                "description": row.description,
+                "severity": row.severity,
+                "timestamp": row.occurred_at.isoformat(),
+            })
+
+        # Anchor on the count so sessions survive a missing login event.
+        session = models.UserSession
+        sessions = select(func.count().label("active")).where(
+            session.user_id == current_user.id, session.is_active.is_(True)
+        ).subquery()
+        login = select(event.occurred_at, event.location_city, event.location_country).where(
+            *scope, event.action == models.AuditAction.LOGIN_SUCCESS
+        ).order_by(*newest).limit(1).subquery()
+        summary = select(sessions, login).select_from(sessions.outerjoin(login, true()))
+        last_login = (await db.execute(summary)).one()
+
+        return {
+            "user_id": str(current_user.id),
+            "last_login": last_login.occurred_at.isoformat() if last_login.occurred_at else None,
+            "last_login_location": f"{last_login.location_city}, {last_login.location_country}" if last_login.occurred_at else None,
+            "active_sessions": last_login.active,
+            "categories": dashboard
+        }
+    except Exception as e:
+        logging.getLogger(__name__).warning("Activity dashboard unavailable: %s", type(e).__name__)
+        return {
+            "user_id": str(current_user.id) if current_user else None,
+            "last_login": None,
+            "last_login_location": None,
+            "active_sessions": 0,
+            "categories": {}
+        }
 
 
 @router.get("/activity/{category}", response_model=dict)
@@ -308,90 +377,6 @@ async def get_profile_activity(
             for log in logs
         ]
     }
-
-
-@router.get("/activity/dashboard")
-async def get_activity_dashboard(
-    current_user: Optional[models.User] = Depends(auth.get_optional_user),
-    db: AsyncSession = Depends(database.get_db)
-):
-    """
-    Get activity dashboard with categorized recent events.
-    Shows overview of all activity categories.
-    """
-    try:
-        if current_user is None:
-            return []
-        categories = [
-            models.EventCategory.SECURITY,
-            models.EventCategory.LOAN,
-            models.EventCategory.KYC,
-            models.EventCategory.PAYMENT,
-            models.EventCategory.PROFILE
-        ]
-
-        dashboard = {}
-
-        for category in categories:
-            query = _customer_audit_events(current_user.id, category).limit(5)
-
-            result = await db.execute(query)
-            logs = result.scalars().all()
-
-            # Count total for this category
-            count_query = select(func.count(models.AuditEvent.seq)).where(
-                models.AuditEvent.actor_type == "customer",
-                models.AuditEvent.actor_id == current_user.id,
-                models.AuditEvent.category == category
-            )
-            count_result = await db.execute(count_query)
-            total = count_result.scalar()
-
-            dashboard[category.lower()] = {
-                "total": total,
-                "recent": [
-                    {
-                        "action": log.action,
-                        "description": log.description,
-                        "severity": log.severity,
-                        "timestamp": log.occurred_at.isoformat()
-                    }
-                    for log in logs
-                ]
-            }
-
-        # Get last login
-        last_login_query = _customer_audit_events(current_user.id).where(
-            models.AuditEvent.action == models.AuditAction.LOGIN_SUCCESS
-        ).limit(1)
-
-        last_login_result = await db.execute(last_login_query)
-        last_login = last_login_result.scalars().first()
-
-        # Get active sessions count
-        session_query = select(func.count(models.UserSession.id)).where(
-            models.UserSession.user_id == current_user.id,
-            models.UserSession.is_active == True
-        )
-        session_result = await db.execute(session_query)
-        active_sessions = session_result.scalar() or 0
-
-        return {
-            "user_id": str(current_user.id),
-            "last_login": last_login.occurred_at.isoformat() if last_login else None,
-            "last_login_location": f"{last_login.location_city}, {last_login.location_country}" if last_login else None,
-            "active_sessions": active_sessions,
-            "categories": dashboard
-        }
-    except Exception as e:
-        logging.getLogger(__name__).warning("Activity dashboard unavailable: %s", type(e).__name__)
-        return {
-            "user_id": str(current_user.id) if current_user else None,
-            "last_login": None,
-            "last_login_location": None,
-            "active_sessions": 0,
-            "categories": {}
-        }
 
 
 @router.delete("/sessions/{session_id}")

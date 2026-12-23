@@ -17,7 +17,7 @@ patterns = [
     "backend/app/ml/artifacts/loan_*.joblib", "backend/app/services/fonts/*.ttf",
     "backend/app/services/fonts/LICENSE.txt", "backend/scripts/migrate.py",
     "frontend/Dockerfile*", "frontend/nginx.conf", "frontend/nginx-start.sh", "frontend/shared/*.ts*",
-    "frontend/shared/*.css", "tools/preview_agreement.py", "tools/report_qa.py", 
+    "frontend/shared/*.css",
 ]
 for portal in ("admin","customer"):
     patterns.extend(f"frontend/{portal}/{p}" for p in [

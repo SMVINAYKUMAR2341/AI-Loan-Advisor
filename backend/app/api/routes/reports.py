@@ -5,7 +5,11 @@ from app import lifecycle
 from app import reports
 from app.services.customer_analysis import snapshot, customer_pdf
 from app.core.runtime import logger
-from datetime import datetime
+from datetime import datetime, timedelta
+from sqlalchemy import update
+from app.services.audit import log_audit
+from app.core.settings import get_settings
+from fastapi import Body
 from datetime import timezone
 from fastapi import APIRouter
 from fastapi import Depends
@@ -31,7 +35,7 @@ router = APIRouter()
 
 @router.get("/admin/reports/stats", response_model=schemas.AdminDashboardStats)
 async def get_admin_reports(
-    current_admin: models.AdminUser = Depends(auth.get_current_admin),
+    current_admin: models.AdminUser = Depends(auth.require_permission("reports.read")),
     db: AsyncSession = Depends(database.get_db)
 ):
     """
@@ -62,7 +66,13 @@ async def get_admin_reports(
     )
 
 
-async def report_response(application, audience, actor_id, preview=False):
+async def record_access(db, application_id, actor_id, action, actor_type="customer", **metadata):
+    await log_audit(db, actor_id, action, entity_type="loan_report", entity_id=application_id,
+                    actor_type=actor_type, metadata=metadata)
+    await db.commit()
+
+
+async def report_response(db, application, audience, actor_id, preview=False):
     """Authorization and current data lookup must precede even a cache hit."""
     try:
         pdf = await run_in_threadpool(
@@ -76,8 +86,12 @@ async def report_response(application, audience, actor_id, preview=False):
 
     disposition = "inline" if preview else "attachment"
     filename = f"Loan_Report_{lifecycle.tracking_ref(application.id)}.pdf"
+    digest = sha256(pdf).hexdigest()
+    await record_access(db, application.id, actor_id, "REPORT_PREVIEW" if preview else "REPORT_DOWNLOAD",
+                        "admin" if audience == "admin" else "customer", pdf_sha256=digest, version="1-" + digest)
     return Response(content=pdf, media_type="application/pdf", headers={
-        "X-Content-SHA256": sha256(pdf).hexdigest(),
+        "X-Content-SHA256": digest,
+        "X-Report-Version": "1-" + digest,
         "Content-Disposition": f'{disposition}; filename="{filename}"',
         "Cache-Control": "private, no-store",
         "X-Content-Type-Options": "nosniff",
@@ -104,7 +118,10 @@ async def get_customer_analysis(
         pdf_bytes = (await run_in_threadpool(pdf_client.request_pdf, "estimate", estimate=data)
                      if pdf_client.enabled() else await run_in_threadpool(customer_pdf, data))
         headers["X-Content-SHA256"] = sha256(pdf_bytes).hexdigest()
+        await record_access(db, application.id, current_user.id, "ESTIMATE_DOWNLOAD",
+                            pdf_sha256=headers["X-Content-SHA256"])
         return Response(content=pdf_bytes, media_type="application/pdf", headers=headers)
+    await record_access(db, application.id, current_user.id, "ESTIMATE_VIEW")
     response.headers.update(headers)
     return data
 
@@ -126,7 +143,7 @@ async def get_loan_report(
     if application.prediction is None:
         raise HTTPException(status_code=400, detail="Loan analysis not yet completed for this application")
 
-    return await report_response(application, "owner", current_user.id, preview)
+    return await report_response(db, application, "owner", current_user.id, preview)
 
 
 @router.get("/loan-application/{application_id}/report-qr")
@@ -136,79 +153,105 @@ async def get_report_qr_code(
     current_user: models.User = Depends(auth.get_current_user),
     db: AsyncSession = Depends(database.get_db)
 ):
-    """QR code (PNG) of a link that downloads the report of one of the customer's own applications.
-
-    The link needs no login. Its token is stored hashed in report_qr_tokens and
-    expires REPORT_QR_TTL_MINUTES after issue (the ``X-Token-Expiry`` header).
-    401 without a customer token; 404 for an application of another customer.
-    """
-    application = await db.scalar(
-        select(models.LoanApplication).where(
-            models.LoanApplication.id == application_id,
-            models.LoanApplication.user_id == current_user.id,
-        )
-    )
-    if application is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Application not found")
-
+    """Create a short-lived proof of report availability. Never grants PDF access."""
+    if get_settings().environment == "production" and request.url.scheme != "https":
+        raise HTTPException(400, "HTTPS required")
+    application = await owned_report(db, application_id, current_user.id, ready=True)
     token, expires_at = await reports.issue_qr_token(db, application, user_id=current_user.id)
-    await db.commit()
+    limit = datetime.now(timezone.utc) + timedelta(minutes=15)
+    if expires_at > limit:
+        expires_at = limit
+        await db.execute(update(models.ReportQrToken).where(
+            models.ReportQrToken.token_hash == reports.qr_token_hash(token)).values(expires_at=limit))
+    url = str(request.url_for("verification_page")) + "#" + token
+    png = await run_in_threadpool(make_qr, url)
+    await record_access(db, application_id, current_user.id, "REPORT_SHARED", expires_at=expires_at.isoformat())
+    return Response(png, media_type="image/png", headers={
+        "Cache-Control": "private, no-store", "X-Token-Expiry": expires_at.isoformat()})
 
-    # The request's base URL works for localhost, LAN addresses and deployed domains alike.
-    # ?ref= shows the tracking reference to people reading the link; the endpoint ignores it.
-    base_url = str(request.base_url).rstrip('/')
-    shareable_url = f"{base_url}/shared-report/{token}?ref={lifecycle.tracking_ref(application.id)}"
 
-    # Generate QR code - Use version=None for auto-fitting
-    qr = qrcode.QRCode(
-        version=None,
-        error_correction=qrcode.constants.ERROR_CORRECT_L,
-        box_size=10,
-        border=4,
-    )
-    qr.add_data(shareable_url)
-    qr.make(fit=True)
+def make_qr(url):
     buf = BytesIO()
-    qr.make_image(fill_color="black", back_color="white").save(buf, format='PNG')
+    qrcode.make(url).save(buf, format="PNG")
+    return buf.getvalue()
 
-    return Response(
-        content=buf.getvalue(),
-        media_type="image/png",
-        headers={
-            "Cache-Control": "private, no-store",
-            "X-Token-Expiry": expires_at.isoformat()
-        }
-    )
+
+async def owned_report(db, ident, owner, ready=False):
+    loan = models.LoanApplication
+    query = select(loan.id).where(loan.id == ident, loan.user_id == owner)
+    if ready:
+        query = query.join(models.LoanPrediction, models.LoanPrediction.application_id == loan.id)
+    row = (await db.execute(query.with_for_update(of=loan))).first()
+    if not row:
+        raise HTTPException(404, "Report unavailable", headers=PRIVATE)
+    return row
+
+
+@router.delete("/loan-application/{application_id}/report-qr")
+async def revoke_report_links(application_id: UUID, current_user=Depends(auth.get_current_user),
+                              db: AsyncSession = Depends(database.get_db)):
+    await owned_report(db, application_id, current_user.id)
+    share = models.ReportQrToken
+    result = await db.execute(update(share).where(
+        share.application_id == application_id, share.user_id == current_user.id,
+        share.revoked_at.is_(None)).values(revoked_at=datetime.now(timezone.utc)))
+    await record_access(db, application_id, current_user.id, "REPORT_REVOKED", count=result.rowcount)
+    return {"revoked": result.rowcount}
+
+
+PRIVATE = {"Cache-Control": "private, no-store", "Referrer-Policy": "no-referrer",
+           "X-Content-Type-Options": "nosniff"}
+
+
+@router.get("/verify-report")
+async def verification_page():
+    # Fragments stay out of HTTP access logs. Remove before making a same-origin request.
+    import secrets
+    nonce = secrets.token_urlsafe(18)
+    policy = f"default-src 'none'; script-src 'nonce-{nonce}'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'"
+    return Response(f"""<!doctype html><title>Report verification</title>
+<p id="result">Unable to verify this report.</p><script nonce="{nonce}">
+const token = location.hash.slice(1);
+history.replaceState(null, "", location.pathname);
+fetch(location.pathname, {{method:"POST", credentials:"omit", body:token}})
+.then(r => r.ok ? r.json() : null).then(data => {{
+  if (data?.verified) document.getElementById("result").textContent =
+    "A report is available. This does not verify a specific PDF or loan approval.";
+}});
+</script>""", media_type="text/html", headers={**PRIVATE, "Content-Security-Policy": policy})
+
+
+@router.post("/verify-report")
+async def verify_report(token: str = Body(media_type="text/plain"), db: AsyncSession = Depends(database.get_db)):
+    return await get_shared_report(token, db)
 
 
 @router.get("/shared-report/{token}")
 async def get_shared_report(token: str, db: AsyncSession = Depends(database.get_db)):
-    """Download a report through a QR share link (no login).
-
-    404 for an unknown token, 410 once the token has expired or was revoked.
-    """
-    share = await reports.find_qr_token(db, token)
+    """Compatibility path returns only availability, including for legacy links."""
+    if not token or len(token) > reports.MAX_QR_TOKEN_LENGTH:
+        raise HTTPException(404, "Invalid link", headers=PRIVATE)
+    model = models.ReportQrToken
+    loan = models.LoanApplication
+    share = await db.scalar(select(model).join(
+        loan, (loan.id == model.application_id) & (loan.user_id == model.user_id)
+    ).join(models.LoanPrediction, models.LoanPrediction.application_id == loan.id).where(
+        model.token_hash == reports.qr_token_hash(token)
+    ).with_for_update(read=True, of=model))
     if share is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Invalid or expired link")
-    if share.revoked_at is not None:
-        raise HTTPException(status_code=status.HTTP_410_GONE, detail="Link revoked")
-    if share.expires_at <= datetime.now(timezone.utc):
-        raise HTTPException(status_code=status.HTTP_410_GONE, detail="Link expired")
-
-    application = await reports.load_application(
-        db, share.application_id, user_id=share.user_id, include_terms=False,
-    )
-    if application is None or application.prediction is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Report not available")
-
-    return await report_response(application, "share", share.token_hash)
+        raise HTTPException(404, "Invalid link", headers=PRIVATE)
+    now = datetime.now(timezone.utc)
+    if share.revoked_at or min(share.expires_at, share.created_at + timedelta(minutes=15)) <= now:
+        raise HTTPException(410, "Link unavailable", headers=PRIVATE)
+    await record_access(db, share.application_id, None, "REPORT_VERIFIED", "system")
+    return Response('{"verified":true}', media_type="application/json", headers=PRIVATE)
 
 
 @router.get("/admin/applications/{application_id}/download-report")
 async def admin_download_report(
     application_id: UUID,
     preview: bool = False,
-    admin = Depends(auth.require_admin()),
+    admin = Depends(auth.require_permission("reports.read")),
     db: AsyncSession = Depends(database.get_db)
 ):
     """Download the loan analysis report PDF of an application (admin), named by tracking reference."""
@@ -218,4 +261,4 @@ async def admin_download_report(
     if application.prediction is None:
         raise HTTPException(status_code=400, detail="Loan prediction not yet generated")
 
-    return await report_response(application, "admin", admin.id, preview)
+    return await report_response(db, application, "admin", admin.id, preview)

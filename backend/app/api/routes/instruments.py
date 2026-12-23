@@ -28,8 +28,17 @@ def private(response: Response):
 
 
 router = APIRouter(dependencies=[Depends(private)])
+
+
+async def agreement_officer(admin=Depends(auth.get_current_review_officer)):
+    if not auth.has_permission(admin, "agreements.sign"):
+        raise HTTPException(403, "Agreement permission required")
+    return admin
+
+
+
 customer = Depends(auth.get_current_user)
-officer = Depends(auth.get_current_review_officer)
+officer = Depends(agreement_officer)
 session = Depends(database.get_db)
 
 
@@ -74,7 +83,8 @@ async def context(db, ident, user=None, write=False):
         person = case["roles"].get("guarantor")
     if user and loan.user_id != user.id and (person or {}).get("user") != str(user.id):
         raise HTTPException(404, "Loan unavailable")
-    a = await db.scalar(select(models.LoanAgreement).where(models.LoanAgreement.application_id == ident))
+    a = await db.scalar(select(models.LoanAgreement).where(models.LoanAgreement.application_id == ident,
+                                                          models.LoanAgreement.user_id == loan.user_id))
     active = bool(a and a.agreement_version in ("v4.0", "v4.1", "v4.2", "v4.3") and a.status == "SIGNED" and a.consent_given)
     if write:
         require(active and loan.lifecycle_status in lifecycle.APPROVED_STAGES, "Signing window closed")
@@ -134,6 +144,11 @@ async def persist(db, loan, row, plan, actor, action, request, entry=None):
     row.payload = service.encode(plan)
     await recompute_kyc_status(db, loan.id)
     fields = {k: entry[k] for k in ("kind", "revision", "digest", "sha256") if entry and k in entry}
+    if action == "ISSUED":
+        fields.update(pdf_sha256=plan["final_sha256"], borrower_sha256=plan["master_sha"],
+                      signed_at=plan["issued_at"], confirmed=True)
+    elif action == "SIGNED":
+        fields.update(consent=True, signed_at=entry["signed_at"])
     await log_audit(db, actor.id, "INSTRUMENT_" + action, entity_type="loan_agreement",
                     entity_id=row.agreement_id, description="Separate instrument " + action.lower(),
                     metadata=dict(fields, manifest_sha256=sha256_hex(row.payload.encode())),
@@ -146,9 +161,9 @@ async def persist(db, loan, row, plan, actor, action, request, entry=None):
 async def issue(ident: UUID, body: Issue, request: Request, admin=officer, db=session):
     loan, a, person, row, _ = await context(db, ident, write=True)
     require(not row and body.confirmed and len(body.reference.strip()) >= 3, "Confirm a new sanction checklist")
-    require(auth.verify_password(body.password, admin.password_hash), "Check officer password")
+    require(await auth.credential_work(auth.verify_password, body.password, admin.password_hash), "Check officer password")
     require(body.borrower_sha256 == await service.master_digest(db, a), "Review the current signed copy")
-    png = validate_signature_png(body.signature)
+    png = await run_in_threadpool(validate_signature_png, body.signature)
     original = await db.scalar(select(models.AgreementArtifact.signature_png).where(
         models.AgreementArtifact.agreement_id == a.id))
     borrower_ink = open_document(original)
@@ -187,7 +202,7 @@ async def sign(ident: UUID, kind: str, body: Sign, request: Request, user=custom
         require(entry["account"] == service.bank_fingerprint(await bank_for(db, loan)), "Repayment account changed")
     require(plan["master_sha"] == await service.master_digest(db, a), "Agreement changed")
     if body.action == "Sign":
-        require(body.consent and auth.verify_password(body.password, user.password_hash),
+        require(body.consent and await auth.credential_work(auth.verify_password, body.password, user.password_hash),
                 "Confirm the instrument and your password")
     if participant_otp.required():
         challenge = SimpleNamespace(key=f"doc-{kind}-{entry['digest'][:32]}", version=entry["revision"],
@@ -196,7 +211,7 @@ async def sign(ident: UUID, kind: str, body: Sign, request: Request, user=custom
         if body.action == "Code":
             return {"ok": True}
     require(body.action == "Sign", "Email verification is disabled in this environment")
-    png = validate_signature_png(body.signature)
+    png = await run_in_threadpool(validate_signature_png, body.signature)
     entry.update(status="Pending verification", signed_at=datetime.now(timezone.utc).isoformat(),
                  method="Password + email code" if participant_otp.required() else "Password")
     pdf = await run_in_threadpool(instrument_pdf, a, entry, png)
@@ -236,13 +251,17 @@ async def review(ident: UUID, kind: str, body: Review, request: Request, admin=o
     return await persist(db, loan, row, plan, admin, entry["status"].upper(), request, entry)
 
 
-async def download(db, ident, kind, user=None):
+async def download(db, ident, kind, user=None, *, actor):
     _, a, _, _, plan = await context(db, ident, user)
     entry = entry_for(plan, kind)
     if user and entry["signer"] != str(user.id):
         raise HTTPException(403, "Only the assigned signer can download this record")
     require(entry.get("artifact"), "Signature pending")
     pdf = await service.file_bytes(db, a, entry)
+    await log_audit(db, actor.id, "INSTRUMENT_DOWNLOAD", entity_type="loan_agreement",
+                    entity_id=a.id, actor_type="customer" if user else "admin",
+                    metadata={"kind": kind, "revision": entry["revision"], "pdf_sha256": entry["sha256"]})
+    await db.commit()
     return Response(pdf, media_type="application/pdf", headers={
         "Content-Disposition": f'attachment; filename="{kind}-{ident}-r{entry["revision"]}.pdf"',
         "Cache-Control": "private, no-store", "X-Content-SHA256": entry["sha256"]})
@@ -250,9 +269,9 @@ async def download(db, ident, kind, user=None):
 
 @router.get("/instruments/{ident}/{kind}/pdf")
 async def personal_pdf(ident: UUID, kind: str, user=customer, db=session):
-    return await download(db, ident, kind, user)
+    return await download(db, ident, kind, user, actor=user)
 
 
 @router.get("/admin/instruments/{ident}/{kind}/pdf")
 async def officer_pdf(ident: UUID, kind: str, admin=officer, db=session):
-    return await download(db, ident, kind)
+    return await download(db, ident, kind, actor=admin)

@@ -36,7 +36,7 @@ async def settle(db, customer_id, payment, key=None):
 
 async def _settle_once(db, customer_id, payment, key):
     method = payment.payment_method.strip()
-    ref = payment.payment_reference
+    ref = payment.payment_reference.strip() if payment.payment_reference is not None else None
     if not method or len(method) > 50 or (ref is not None and (not ref.strip() or len(ref) > 100)):
         raise HTTPException(422, "Invalid payment method or reference")
     if key is not None and (not key.strip() or len(key) > 128):
@@ -68,7 +68,8 @@ async def _settle_once(db, customer_id, payment, key):
         raise HTTPException(409, "Ambiguous EMI schedule")
     row = rows[0]
     amount = Decimal(str(row.emi_amount))
-    if not amount.is_finite() or amount <= 0 or (not by_id and Decimal(str(payment.amount)) != amount):
+    if (not amount.is_finite() or amount <= 0 or amount.as_tuple().exponent < -2
+            or (not by_id and Decimal(str(payment.amount)) != amount)):
         raise HTTPException(409, "Invalid or mismatched scheduled EMI amount")
 
     request_key = f"key:{key}" if key else f"ref:{ref}" if ref else f"emi:{row.id}"
@@ -93,7 +94,8 @@ async def _settle_once(db, customer_id, payment, key):
                 or row.payment_reference != receipt.payment_reference):
             raise HTTPException(409, "Conflicting payment key, reference or instalment")
     else:
-        if row.payment_status not in ("DUE", "OVERDUE") or row.payment_amount:
+        if (row.payment_status not in ("DUE", "OVERDUE") or row.payment_amount
+                or row.payment_reference is not None or row.payment_date is not None):
             raise HTTPException(409, "EMI already paid or unavailable for full payment")
         lifecycle.require_status(application.lifecycle_status, lifecycle.REPAYMENT_STATUSES,
                                  action="pay an EMI")
@@ -118,3 +120,50 @@ async def _settle_once(db, customer_id, payment, key):
     return dict(message=f"EMI #{row.emi_number} payment successful", repayment_id=str(row.id),
                 amount=row.payment_amount, payment_reference=row.payment_reference)
 
+
+async def reconcile(db, loan_id):
+    """Single statement snapshot. Never infer bank settlement from local records."""
+    rows = (await db.execute(text("""
+        SELECT l.lifecycle_status, d.status AS payout_status, d.amount,
+               d.user_id = l.user_id AS owns_payout, a.loan_amount, a.processing_fee,
+               a.tenure_months, r.emi_number, r.principal_component, r.emi_amount,
+               r.payment_status, r.payment_amount, c.repayment_id AS receipt,
+               c.customer_id = l.user_id AND c.payment_reference = r.payment_reference AS matched
+        FROM loan_applications l
+        LEFT JOIN loan_agreements a ON a.application_id = l.id AND a.user_id = l.user_id
+        LEFT JOIN disbursements d ON d.application_id = l.id AND d.status IS DISTINCT FROM 'FAILED'
+        LEFT JOIN repayments r ON r.application_id = l.id
+        LEFT JOIN repayment_receipts c ON c.repayment_id = r.id
+        WHERE l.id = :loan_id ORDER BY r.emi_number
+    """), {"loan_id": loan_id})).all()
+    if not rows:
+        raise HTTPException(404, "Application not found")
+    first = rows[0]
+    scheduled = [row for row in rows if row.emi_number is not None]
+    issues = set()
+    if first.payout_status != "COMPLETED" or not first.owns_payout:
+        issues.add("PAYOUT_UNCONFIRMED")
+    if first.loan_amount is None:
+        issues.add("AGREEMENT_MISSING")
+    else:
+        from app.services.emi_schedule import money
+        principal = money(first.loan_amount)
+        if first.amount is None or money(first.amount) != principal - money(first.processing_fee or 0):
+            issues.add("PAYOUT_AMOUNT")
+        if (len(scheduled) != first.tenure_months
+                or any(r.emi_number != i for i, r in enumerate(scheduled, 1))
+                or sum(money(r.principal_component) for r in scheduled) != principal):
+            issues.add("SCHEDULE_MISMATCH")
+    paid = 0
+    for row in scheduled:
+        if row.payment_status == "PAID":
+            paid += 1
+            if not row.matched or row.payment_amount != row.emi_amount:
+                issues.add("PAYMENT_MISMATCH")
+        elif row.receipt is not None or row.payment_amount:
+            issues.add("UNSETTLED_PAYMENT")
+    expected = "CLOSED" if paid and paid == len(scheduled) else "REPAYING" if paid else "DISBURSED"
+    if first.lifecycle_status != expected:
+        issues.add("LIFECYCLE_MISMATCH")
+    return {"application_id": str(loan_id), "scheduled": len(scheduled),
+            "paid": paid, "issues": sorted(issues)}

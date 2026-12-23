@@ -1,4 +1,13 @@
-import logging
+import base64
+import os
+import time
+import uuid
+from datetime import timezone
+from cryptography.hazmat.primitives.twofactor import InvalidToken
+from cryptography.hazmat.primitives.twofactor.totp import TOTP
+from cryptography.hazmat.primitives.hashes import SHA1
+from jose import jwt, JWTError
+from sqlalchemy import update
 
 from sqlalchemy.exc import IntegrityError
 from app.services.audit import log_audit
@@ -20,6 +29,18 @@ from app import schemas
 router = APIRouter()
 
 
+def _mfa_ok(admin, otp, now):
+    key = os.getenv(f"ADMIN_TOTP_{admin.id.hex.upper()}")
+    if key is None:
+        return auth._settings.environment != "production"
+    if not otp or (admin.last_login and int(admin.last_login.timestamp()) // 30 >= int(now.timestamp()) // 30):
+        return False
+    try:
+        return TOTP(base64.b32decode(key), 6, SHA1(), 30).verify(otp.encode(), now.timestamp()) is None
+    except (ValueError, InvalidToken):
+        return False
+
+
 def generate_customer_id() -> str:
     """Generate a unique customer ID like LA20250001"""
     year = datetime.now().year
@@ -28,15 +49,16 @@ def generate_customer_id() -> str:
 
 
 @router.post("/signup", response_model=schemas.UserResponse)
-async def signup(user: schemas.UserCreate, db: AsyncSession = Depends(database.get_db)):
+async def signup(user: schemas.UserCreate, request: Request, db: AsyncSession = Depends(database.get_db)):
     """Register a new user with complete profile data"""
+    auth.limit_attempts(request, user.mobile_number)
     try:
         reserved_id = await auth.route_customer(db, mobile=user.mobile_number, signup=True, email=user.email)
         # Check if user exists
-        query = select(models.User).where(
-            (models.User.mobile_number == user.mobile_number) |
-            (models.User.email == user.email)
-        )
+        match = models.User.mobile_number == user.mobile_number
+        if user.email:
+            match = match | (models.User.email == user.email)
+        query = select(models.User.id).where(match).limit(1)
         result = await db.execute(query)
         existing_user = result.scalars().first()
 
@@ -47,8 +69,8 @@ async def signup(user: schemas.UserCreate, db: AsyncSession = Depends(database.g
             )
 
         # Hash password and PIN
-        hashed_password = auth.get_password_hash(user.password)
-        hashed_pin = auth.get_password_hash(user.pin) if user.pin else None
+        hashed_password = await auth.credential_work(auth.get_password_hash, user.password)
+        hashed_pin = await auth.credential_work(auth.get_password_hash, user.pin) if user.pin else None
 
         # Generate customer ID
         customer_id = generate_customer_id()
@@ -126,6 +148,7 @@ async def login(
     """
     from app.utils import device_utils
 
+    auth.limit_attempts(request, user_credentials.mobile_number)
     expected_id = await auth.route_customer(db, mobile=user_credentials.mobile_number)
     query = select(models.User).where(models.User.mobile_number == user_credentials.mobile_number)
     if expected_id is not None:
@@ -141,7 +164,7 @@ async def login(
         )
 
     # Verify password
-    if not auth.verify_password(user_credentials.password, user.password_hash):
+    if not await auth.credential_work(auth.verify_password, user_credentials.password, user.password_hash):
         # Log failed login
         await log_audit(
             db, user.id,
@@ -195,7 +218,7 @@ async def login(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="PIN is required"
             )
-        if not auth.verify_password(user_credentials.pin, user.pin_hash):
+        if not await auth.credential_work(auth.verify_password, user_credentials.pin, user.pin_hash):
             await log_audit(
                 db, user.id,
                 models.AuditAction.LOGIN_FAILED,
@@ -210,10 +233,16 @@ async def login(
             )
 
     # ===== SUCCESS - Create Session and Log =====
-    # Rollback expires ORM attributes even when expire_on_commit is disabled.
+    # Capture response fields before commit.
     identity = dict(user_id=str(user.id), customer_id=user.customer_id,
                     first_name=user.first_name, role=user.role)
-    mobile = user.mobile_number
+    if not user.password_hash.startswith("$argon2id$") or (user.pin_hash and not user.pin_hash.startswith("$argon2id$")):
+        old = auth.credential_stamp(user)
+        await db.refresh(user, with_for_update=True)
+        if old != auth.credential_stamp(user) or not user.is_active:
+            raise HTTPException(401, "Sign in again")
+        await auth.credential_work(auth.upgrade_credentials, user, user_credentials.password, user_credentials.pin)
+    stamp = auth.credential_stamp(user)
     try:
         # Get device info
         user_agent = request.headers.get("User-Agent", "")
@@ -227,7 +256,6 @@ async def login(
         is_new_location = await device_utils.check_new_location(db, user.id, location.get("city"))
 
         # Create session record
-        import uuid
         session_id = uuid.uuid4()
         token_hash = device_utils.hash_ip(str(session_id))
 
@@ -246,6 +274,7 @@ async def login(
             token_hash=token_hash
         )
         db.add(new_session)
+        await db.flush()
 
         # Log successful login
         await log_audit(
@@ -257,16 +286,14 @@ async def login(
             actor_type="customer",
         )
         await db.commit()
-    except Exception as audit_error:
-        logging.getLogger(__name__).warning("Login audit failed: %s", type(audit_error).__name__)
-        # Don't crash login for auditing errors
+    except Exception:
         await db.rollback()
-        session_id = None
+        raise HTTPException(503, "Unable to establish session") from None
 
     # Generate token
     access_token_expires = timedelta(minutes=auth.ACCESS_TOKEN_EXPIRE_MINUTES)
     access_token = auth.create_access_token(
-        data={"sub": mobile, "user_id": identity["user_id"], "role": identity["role"]},
+        data={"sid": str(session_id), "cv": stamp, "user_id": identity["user_id"], "role": identity["role"]},
         expires_delta=access_token_expires
     )
 
@@ -281,64 +308,41 @@ async def login(
 @router.post("/admin/login", response_model=schemas.LoginResponse)
 async def admin_login(
     credentials: schemas.AdminLogin,
+    request: Request,
     db: AsyncSession = Depends(database.get_db)
 ):
-    """
-    Admin Login - Authenticates against SEPARATE admin_users table
-    """
-    # Find admin user by admin_id
+    auth.limit_attempts(request, credentials.admin_id)
     query = select(models.AdminUser).where(models.AdminUser.admin_id == credentials.admin_id.strip())
-    result = await db.execute(query)
-    admin = result.scalars().first()
-
-    if not admin:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid Admin ID"
-        )
-
-    # Verify Email matches
-    if admin.email != credentials.email:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Email does not match Admin ID record"
-        )
-
-    if not admin.is_active:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Admin account is inactive"
-        )
-
-    # Verify password
-    if not auth.verify_password(credentials.password, admin.password_hash):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid password"
-        )
-
-    # Verify PIN (Compulsory)
-    if not admin.pin_hash:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Account setup incomplete: PIN not set"
-        )
-
-    if not auth.verify_password(credentials.pin, admin.pin_hash):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid PIN"
-        )
-
-    # Update last login
-    admin.last_login = datetime.now()
+    admin = (await db.execute(query)).scalars().first()
+    valid = (admin and admin.is_active and admin.email == credentials.email and admin.pin_hash
+             and auth.staff_role(admin) in auth.ROLE_PERMISSIONS
+             and await auth.credential_work(auth.verify_password, credentials.password, admin.password_hash)
+             and await auth.credential_work(auth.verify_password, credentials.pin, admin.pin_hash))
+    if valid:
+        old = auth.credential_stamp(admin)
+        await db.refresh(admin, with_for_update=True)
+        now = datetime.now(timezone.utc)
+        valid = admin.is_active and old == auth.credential_stamp(admin) and admin.email == credentials.email
+        if valid and not credentials.otp and os.getenv(f"ADMIN_TOTP_{admin.id.hex.upper()}"):
+            raise HTTPException(401, "Authenticator code required")
+        valid = valid and _mfa_ok(admin, credentials.otp, now)
+    if not valid:
+        if admin:
+            await log_audit(db, admin.id, models.AuditAction.LOGIN_FAILED, request=request, actor_type="admin")
+            await db.commit()
+        raise HTTPException(401, "Invalid credentials")
+    await auth.credential_work(auth.upgrade_credentials, admin, credentials.password, credentials.pin)
+    admin.last_login = now
+    await db.flush()
+    await log_audit(db, admin.id, models.AuditAction.LOGIN_SUCCESS, request=request, actor_type="admin")
+    stamp = auth.credential_stamp(admin)
     await db.commit()
 
     # Generate token with special admin type
     access_token_expires = timedelta(minutes=auth.ADMIN_TOKEN_EXPIRE_MINUTES)
     access_token = auth.create_access_token(
         data={
-            "sub": admin.email,
+            "cv": stamp,
             "user_id": str(admin.id),
             "role": "bank_officer",
             "user_type": "admin", # Distinguish from customers
@@ -356,3 +360,54 @@ async def admin_login(
         "access_token": access_token,
         "token_type": "bearer"
     }
+
+@router.post("/logout")
+async def logout(user=Depends(auth.get_current_user), db=Depends(database.get_db)):
+    await db.execute(update(models.UserSession).where(
+        models.UserSession.id == user._session_id, models.UserSession.user_id == user.id
+    ).values(is_active=False, ended_at=datetime.now(timezone.utc)))
+    await log_audit(db, user.id, models.AuditAction.LOGOUT, actor_type="customer", session_id=user._session_id)
+    await db.commit()
+    return {"message": "Signed out"}
+
+
+@router.post("/admin/logout")
+async def staff_logout(admin=Depends(auth.authenticated_staff), db=Depends(database.get_db)):
+    # Advance the session marker, preserving the TOTP replay guard.
+    admin.last_login = datetime.now(timezone.utc)
+    await log_audit(db, admin.id, models.AuditAction.LOGOUT, actor_type="admin")
+    await db.commit()
+    return {"message": "Signed out"}
+
+
+def issue_reset_token(account):
+    """Trusted recovery service only, after independent identity verification."""
+    return jwt.encode({"type": "reset", "uid": str(account.id), "cv": auth.credential_stamp(account),
+                       "staff": isinstance(account, models.AdminUser),
+                       "exp": int(time.time()) + 600, "jti": uuid.uuid4().hex},
+                      auth.SECRET_KEY, algorithm=auth.ALGORITHM)
+
+
+@router.post("/auth/reset-password")
+async def reset_password(body: schemas.ResetPassword, request: Request, db=Depends(database.get_db)):
+    auth.limit_attempts(request, "reset-" + body.token[-32:])
+    try:
+        claims = jwt.decode(body.token, auth.SECRET_KEY, algorithms=[auth.ALGORITHM],
+                            options={"require_exp": True})
+        if claims["type"] != "reset" or type(claims["staff"]) is not bool:
+            raise ValueError
+        uid = uuid.UUID(claims["uid"])
+    except (JWTError, ValueError, KeyError, TypeError):
+        raise HTTPException(401, "Invalid recovery link") from None
+    if not claims["staff"]:
+        await auth.route_customer(db, uid)
+    account = await db.get(models.AdminUser if claims["staff"] else models.User, uid,
+                           with_for_update=True, populate_existing=True)
+    if not account or not account.is_active:
+        raise HTTPException(401, "Invalid recovery link")
+    auth._validate_stamp(account, claims)
+    account.password_hash = await auth.credential_work(auth.get_password_hash, body.new_password)
+    await log_audit(db, uid, models.AuditAction.PASSWORD_CHANGED, description="Verified password recovery",
+                    actor_type="admin" if claims["staff"] else "customer", request=request)
+    await db.commit()
+    return {"message": "Password changed. Sign in again."}

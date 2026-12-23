@@ -46,7 +46,7 @@ def upload_path(value: str) -> Path:
     return _safe(_roots()[0], path)
 
 
-def _key(value):
+def upload_key(value):
     path = _logical(value)
     if len(path.parts) < 2:
         raise ValueError("Missing filename")
@@ -56,7 +56,7 @@ def _key(value):
 def borrower_upload_key(value, user_id):
     """Normalize legacy absolute paths before checking borrower ownership."""
     try:
-        key = _key(value)
+        key = upload_key(value)
         if not key.startswith(f"uploads/{user_id}/"):
             return None
         if is_local() and not upload_path(key).is_file():
@@ -90,6 +90,8 @@ def _remote():
 def _put(client, bucket, key, data, **options):
     if client.get_bucket_versioning(Bucket=bucket).get("Status") != "Enabled":
         raise RuntimeError("Bucket versioning required")
+    if kms := os.getenv("LOAN_S3_KMS_KEY_ID"):
+        options.update(ServerSideEncryption="aws:kms", SSEKMSKeyId=kms)
     result = client.put_object(Bucket=bucket, Key=key, Body=data,
                                Metadata={"sha256": hashlib.sha256(data).hexdigest()},
                                **options)
@@ -110,7 +112,9 @@ def _get(client, bucket, key, version=None):
             raise FileNotFoundError(key) from exc
         raise
     with closing(response["Body"]) as stream:
-        data = stream.read()
+        data = stream.read(12 * 1024 * 1024 + 1)
+        if len(data) > 12 * 1024 * 1024:
+            raise IOError("Document too large")
     if hashlib.sha256(data).hexdigest() != response.get("Metadata", {}).get("sha256"):
         raise IOError("Upload checksum mismatch")
     return data
@@ -133,14 +137,14 @@ def _write(target, data, replace):
 
 
 def save_upload(value: str, data: bytes):
-    key = _key(value)
+    key = upload_key(value)
     if is_local():
         return _write(_safe(_roots()[0], Path(key)), data, True)
     return _put(*_remote(), key, data)
 
 
 def read_upload(value: str, version_id=None) -> bytes:
-    key = _key(value)
+    key = upload_key(value)
     if is_local():
         if version_id is not None:
             raise ValueError("Versions require S3")
@@ -150,7 +154,7 @@ def read_upload(value: str, version_id=None) -> bytes:
 
 def migrate_upload(value: str):
     """Copy one local file without replacing a current remote object."""
-    key = _key(value)
+    key = upload_key(value)
     data = upload_path(key).read_bytes()
     client, bucket = _remote()
     try:
@@ -167,7 +171,7 @@ def migrate_upload(value: str):
 
 def restore_upload(value: str, version_id: str):
     """Recover a selected version locally, never overwriting existing files."""
-    key = _key(value)
+    key = upload_key(value)
     if not version_id or version_id == "null":
         raise ValueError("Specify a version")
     target = _safe(_roots()[0], Path(key))
@@ -184,7 +188,8 @@ if __name__ == "__main__":
     restore.add_argument("version")
     args = parser.parse_args()
     if args.action == "restore":
-        print(restore_upload(args.key, args.version))
+        restore_upload(args.key, args.version)
+        print("Restored")
     else:
         for key in args.keys:
-            print(key, migrate_upload(key) or "already verified")
+            print("Copied and verified" if migrate_upload(key) else "Already verified")

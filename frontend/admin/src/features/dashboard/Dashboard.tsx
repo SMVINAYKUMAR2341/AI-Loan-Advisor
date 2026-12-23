@@ -60,8 +60,15 @@ const ChartMessage = ({ message }: { message: string }) => (
 );
 
 export default function Dashboard() {
-  const {data, isPending: loading, isError} = useAdminFeed("overview", () =>
-    Promise.all([adminApi.getStats(), adminApi.getApplications(), adminApi.getNotifications(), adminApi.getRepayments()]));
+  const {data, isPending: loading, isError} = useAdminFeed("overview", async () => {
+    const {permissions} = await adminApi.getProfile();
+    const loans = permissions.includes("loans.read");
+    const stats = loans ? adminApi.getStats() : Promise.resolve(EMPTY_STATS);
+    const applications = loans ? adminApi.getApplications() : Promise.resolve([]);
+    const messages = permissions.includes("notifications.send") ? adminApi.getNotifications() : Promise.resolve([]);
+    const repayments = permissions.includes("finance.read") ? adminApi.getRepayments() : Promise.resolve([]);
+    return Promise.all([stats, applications, messages, repayments] as const);
+  });
   const stats = data?.[0] ?? EMPTY_STATS;
   const applications = data?.[1].slice(0, 5) ?? [];
   const notifications = data?.[2].slice(0, 5) ?? [];

@@ -1,5 +1,7 @@
 import { ReactNode, useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
+import { useQueryClient } from '@tanstack/react-query';
+import { API_BASE_URL, getAuthHeaders } from '@/services/api';
 import { AppSidebar } from './AppSidebar';
 import { SidebarProvider, SidebarTrigger } from '@/components/ui/sidebar';
 import { Bell, User, Menu, X } from 'lucide-react';
@@ -12,6 +14,7 @@ interface AdminLayoutProps {
 
 export function AdminLayout({ children }: AdminLayoutProps) {
   const navigate = useNavigate();
+  const queryClient = useQueryClient();
   const [isMobile, setIsMobile] = useState(false);
 
   // Check if user is logged in
@@ -33,10 +36,16 @@ export function AdminLayout({ children }: AdminLayoutProps) {
   }, []);
 
   const handleLogout = () => {
+    if (localStorage.getItem('admin_token')) {
+      void fetch(API_BASE_URL + '/admin/logout', {
+        method: 'POST', headers: getAuthHeaders(), keepalive: true,
+      }).catch(() => undefined);
+    }
+    queryClient.clear();
     localStorage.removeItem('adminLoggedIn');
     localStorage.removeItem('admin_token');
     localStorage.removeItem('admin_user');
-    navigate('/login');
+    window.location.replace('/login');
   };
 
   return (

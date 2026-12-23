@@ -19,7 +19,7 @@ load_dotenv()
 # Get the exact database URL the server uses
 DATABASE_URL = os.getenv("DATABASE_URL")
 if not DATABASE_URL:
-    DATABASE_URL = "postgresql+asyncpg://neondb_owner:REMOVED_NEON_CREDENTIAL@ep-ancient-smoke-a1z5yh5g-pooler.ap-southeast-1.aws.neon.tech/neondb?sslmode=require"
+    raise SystemExit("Set DATABASE_URL in the environment before running this utility.")
 
 # Fix for asyncpg
 if "sslmode=" in DATABASE_URL:

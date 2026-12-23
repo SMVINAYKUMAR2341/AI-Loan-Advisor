@@ -1,7 +1,47 @@
 """Bound active work AND waiting requests. One gate per ASGI worker."""
 import asyncio
+import re
+from starlette.responses import JSONResponse
+from starlette._utils import get_route_path
 from fastapi import HTTPException
 from starlette.concurrency import run_in_threadpool
+
+
+class AgreementDownloads:
+    """Admit small batches before authentication opens a database transaction."""
+    path = re.compile(r"/(?:kyc|admin/applications)/[^/]+/agreement/download/?")
+
+    def __init__(self, app, active=2, limit=100, timeout=150):
+        self.app = app
+        self.slots = asyncio.BoundedSemaphore(active)
+        self.pending = 0
+        self.limit = limit
+        self.timeout = timeout
+
+    async def __call__(self, scope, receive, send):
+        if (scope["type"] != "http" or scope["method"] != "GET"
+                or not self.path.fullmatch(get_route_path(scope))):
+            return await self.app(scope, receive, send)
+
+        async def busy():
+            response = JSONResponse({"detail": "Agreement queue busy. Retry shortly."},
+                                    503, headers={"Retry-After": "5", "Cache-Control": "no-store"})
+            await response(scope, receive, send)
+
+        if self.pending >= self.limit:
+            return await busy()
+        self.pending += 1
+        try:
+            try:
+                await asyncio.wait_for(self.slots.acquire(), self.timeout)
+            except TimeoutError:
+                return await busy()
+            try:
+                await self.app(scope, receive, send)
+            finally:
+                self.slots.release()
+        finally:
+            self.pending -= 1
 
 
 def unavailable(message="Prediction temporarily unavailable. Try again shortly."):
@@ -58,6 +98,8 @@ def analyze(features, *, manual_review=False):
     # Weights are shared, per-request explanation state is not.
     result = copy(get_advisor()).analyze(features)
     if manual_review:
+        if result.get("inference_metadata"):
+            result["inference_metadata"]["decision_source"] = "manual_review"
         result.update(decision="PENDING_REVIEW", decision_reason="Requires independent lender assessment.",
                       kyc_required=False, next_steps=["Request a lender assessment."])
     return result

@@ -16,9 +16,9 @@ from app import schemas
 router = APIRouter()
 
 
-@router.get("/user/me")
-async def read_users_me(current_user: Optional[models.User] = Depends(auth.get_optional_user)):
-    """Get current user profile - returns null if not logged in"""
+@router.get("/user/me", response_model=schemas.UserResponse)
+async def read_users_me(current_user: models.User = Depends(auth.get_current_user)):
+    """Return only the authenticated customer's public profile fields."""
     if current_user is None:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -28,7 +28,7 @@ async def read_users_me(current_user: Optional[models.User] = Depends(auth.get_o
 
 
 @router.get("/user/{user_id}", response_model=schemas.UserResponse)
-async def get_user(user_id: str, db: AsyncSession = Depends(database.get_db)):
+async def get_user(user_id: str, current_user: models.User = Depends(auth.get_current_user)):
     """Get user profile by ID"""
     from uuid import UUID as PyUUID
     try:
@@ -36,14 +36,9 @@ async def get_user(user_id: str, db: AsyncSession = Depends(database.get_db)):
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid user ID format")
 
-    query = select(models.User).where(models.User.id == uuid_obj)
-    result = await db.execute(query)
-    user = result.scalars().first()
-
-    if not user:
+    if current_user.id != uuid_obj:
         raise HTTPException(status_code=404, detail="User not found")
-
-    return user
+    return current_user
 
 
 @router.put("/user/password")
@@ -55,11 +50,11 @@ async def change_password(
     """Change user password"""
 
     # Verify current password
-    if not auth.verify_password(request.current_password, current_user.password_hash):
+    if not await auth.credential_work(auth.verify_password, request.current_password, current_user.password_hash):
         raise HTTPException(status_code=400, detail="Current password is incorrect")
 
     # Update password
-    current_user.password_hash = auth.get_password_hash(request.new_password)
+    current_user.password_hash = await auth.credential_work(auth.get_password_hash, request.new_password)
 
     # Log audit
     await log_audit(
@@ -129,14 +124,14 @@ async def change_pin(
             detail="No PIN set for this account"
         )
 
-    if not auth.verify_password(pin_data.current_pin, current_user.pin_hash):
+    if not await auth.credential_work(auth.verify_password, pin_data.current_pin, current_user.pin_hash):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Current PIN is incorrect"
         )
 
     # Hash new PIN
-    new_hash = auth.get_password_hash(pin_data.new_pin)
+    new_hash = await auth.credential_work(auth.get_password_hash, pin_data.new_pin)
     current_user.pin_hash = new_hash
 
     # Log the action

@@ -966,7 +966,19 @@ async def _create_agreement_artifacts(conn: AsyncConnection) -> None:
 
 
 # Applied in order. Append new patches at the end.
+async def migrate_v001_listing_indexes(conn: AsyncConnection) -> None:
+    """Match new and existing installations without changing existing records."""
+    for table, name in (
+        (models.LoanApplication, "ix_loan_applications_user_created_id"),
+        (models.LoanApplication, "ix_loan_applications_created_id"),
+        (models.TicketMessage, "ix_ticket_messages_ticket_created_id"),
+    ):
+        index = next(idx for idx in table.__table__.indexes if idx.name == name)
+        await conn.run_sync(lambda sync_conn: index.create(sync_conn, checkfirst=True))
+
+
 PATCHES = (
+    migrate_v001_listing_indexes,
     _add_loan_application_idempotency,
     _point_officer_columns_at_admin_users,
     _create_docs_audit_events,

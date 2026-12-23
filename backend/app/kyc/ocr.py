@@ -1,5 +1,6 @@
 """Local Tesseract OCR runner for images and PDFs, plus docs.ocr_results persistence."""
 
+from contextlib import closing
 import asyncio
 import base64
 from fastapi import HTTPException
@@ -15,6 +16,8 @@ from sqlalchemy.future import select
 from starlette.concurrency import run_in_threadpool
 
 from app.core.settings import get_settings
+from app.kyc.content import PDF_LOCK, check_page
+import re
 from app.kyc.parsers import mask_aadhaar_numbers, parse_document_fields
 
 _SEMAPHORE: Optional[asyncio.Semaphore] = None
@@ -32,7 +35,7 @@ def _run_ocr_sync(file_bytes: bytes, mime_type: Optional[str], document_type: st
     try:
         import pytesseract
         from PIL import Image
-    except ImportError as exc:
+    except ImportError:
         return {
             "status": "UNAVAILABLE",
             "engine": "tesseract",
@@ -40,7 +43,7 @@ def _run_ocr_sync(file_bytes: bytes, mime_type: Optional[str], document_type: st
             "confidence": None,
             "extracted_fields": {},
             "masked_raw_text": "",
-            "error_message": f"OCR dependencies missing ({exc}). Check pytesseract/Pillow and TESSERACT_CMD.",
+            "error_message": "OCR dependencies unavailable",
         }
 
     if settings.tesseract_cmd:
@@ -52,13 +55,13 @@ def _run_ocr_sync(file_bytes: bytes, mime_type: Optional[str], document_type: st
                 "confidence": None,
                 "extracted_fields": {},
                 "masked_raw_text": "",
-                "error_message": f"TESSERACT_CMD not found at {settings.tesseract_cmd}",
+                "error_message": "OCR engine unavailable",
             }
         pytesseract.pytesseract.tesseract_cmd = settings.tesseract_cmd
 
     try:
         version_str = str(pytesseract.get_tesseract_version())
-    except Exception as exc:
+    except Exception:
         return {
             "status": "UNAVAILABLE",
             "engine": "tesseract",
@@ -66,7 +69,7 @@ def _run_ocr_sync(file_bytes: bytes, mime_type: Optional[str], document_type: st
             "confidence": None,
             "extracted_fields": {},
             "masked_raw_text": "",
-            "error_message": f"Tesseract unavailable ({exc}). Verify TESSERACT_CMD.",
+            "error_message": "OCR engine unavailable",
         }
 
     images: list[Any] = []
@@ -75,7 +78,7 @@ def _run_ocr_sync(file_bytes: bytes, mime_type: Optional[str], document_type: st
         if is_pdf:
             try:
                 import pypdfium2 as pdfium
-            except ImportError as exc:
+            except ImportError:
                 return {
                     "status": "FAILED",
                     "engine": "tesseract",
@@ -83,14 +86,14 @@ def _run_ocr_sync(file_bytes: bytes, mime_type: Optional[str], document_type: st
                     "confidence": None,
                     "extracted_fields": {},
                     "masked_raw_text": "",
-                    "error_message": f"pypdfium2 not installed for PDF OCR ({exc})",
+                    "error_message": "PDF OCR unavailable",
                 }
-            pdf = pdfium.PdfDocument(file_bytes)
-            page_count = min(len(pdf), settings.ocr_max_pdf_pages)
-            for idx in range(page_count):
-                page = pdf[idx]
-                bitmap = page.render(scale=2.0)
-                images.append(bitmap.to_pil())
+            with PDF_LOCK, pdfium.PdfDocument(file_bytes) as pdf:
+                page_count = min(len(pdf), settings.ocr_max_pdf_pages)
+                for idx in range(page_count):
+                    check_page(*pdf.get_page_size(idx))
+                    with closing(pdf[idx]) as page, closing(page.render(scale=2.0)) as bitmap:
+                        images.append(bitmap.to_pil().copy())
         else:
             images.append(Image.open(io.BytesIO(file_bytes)))
 
@@ -145,7 +148,7 @@ def _run_ocr_sync(file_bytes: bytes, mime_type: Optional[str], document_type: st
             "masked_raw_text": masked_text,
             "error_message": None,
         }
-    except Exception as exc:
+    except Exception:
         return {
             "status": "FAILED",
             "engine": "tesseract",
@@ -153,11 +156,33 @@ def _run_ocr_sync(file_bytes: bytes, mime_type: Optional[str], document_type: st
             "confidence": None,
             "extracted_fields": {},
             "masked_raw_text": "",
-            "error_message": str(exc),
+            "error_message": "OCR processing failed",
         }
+    finally:
+        for image in images:
+            image.close()
 
 
-async def run_ocr(
+def mask_fields(fields):
+    masked = dict(fields or {})
+    for key in ("pan_number", "account_number", "aadhaar_number"):
+        if masked.get(key):
+            masked[key] = "****" + str(masked[key])[-4:]
+    return masked
+
+
+async def run_ocr(file_bytes: bytes, *, mime_type=None, document_type=""):
+    result = await _run_ocr(file_bytes, mime_type=mime_type, document_type=document_type)
+    result["extracted_fields"] = mask_fields(result.get("extracted_fields"))
+    text = mask_aadhaar_numbers(result.get("masked_raw_text") or "")
+    result["masked_raw_text"] = re.sub(
+        r"(?i)[a-z]{5}[0-9]{4}[a-z]|[0-9]{9,18}", "****", text)
+    if result.get("error_message"):
+        result["error_message"] = "OCR unavailable or failed"
+    return result
+
+
+async def _run_ocr(
     file_bytes: bytes,
     *,
     mime_type: Optional[str] = None,

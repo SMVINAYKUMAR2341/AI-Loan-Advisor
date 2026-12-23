@@ -13,6 +13,8 @@ def register_models():
     from app import models
     from app.services import mail_queue  # noqa: F401
     from app.models import catalog, joint  # noqa: F401
+    from app.models import chat  # noqa: F401
+    from app.api.routes import ticket_models  # noqa: F401
     from app.services import custody, participant_otp, underwriting  # noqa: F401
 
     return models.Base.metadata, models.DocsBase.metadata

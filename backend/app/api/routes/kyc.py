@@ -1,3 +1,7 @@
+import re
+
+from app.kyc.content import validate_content
+from app.utils.storage import borrower_upload_key
 from app.kyc.eligibility import verify_kyc_eligibility
 from app import lifecycle
 from app.core.errors import APIException
@@ -33,6 +37,31 @@ from app import schemas
 router = APIRouter()
 
 
+async def _approved_upload(db, app_uuid, user_id, *, lock=False):
+    query = select(models.LoanApplication).where(models.LoanApplication.id == app_uuid)
+    if lock:
+        query = query.with_for_update()
+    result = await db.execute(query)
+    application = result.scalars().first()
+
+    if not application or application.user_id != user_id:
+        raise HTTPException(status_code=404, detail="Application not found")
+
+    # Check if approved (an approved stage of the lifecycle status)
+    pred_query = select(models.LoanPrediction).where(
+        models.LoanPrediction.application_id == app_uuid
+    )
+    pred_result = await db.execute(pred_query)
+    prediction = pred_result.scalars().first()
+
+    if not prediction or lifecycle.decision_for(application.lifecycle_status) != lifecycle.APPROVED:
+        raise HTTPException(status_code=400, detail="Documents can only be uploaded for approved loans")
+
+    from app.services.underwriting import check_editable
+    await check_editable(db, application)
+    return application
+
+
 @router.post("/documents/upload", response_model=schemas.KYCDocumentResponse)
 async def upload_document(
     application_id: str = Form(...),
@@ -54,26 +83,11 @@ async def upload_document(
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid application ID")
 
-    # Verify application
-    query = select(models.LoanApplication).where(models.LoanApplication.id == app_uuid)
-    result = await db.execute(query)
-    application = result.scalars().first()
-
-    if not application or application.user_id != current_user.id:
-        raise HTTPException(status_code=404, detail="Application not found")
-
-    # Check if approved (an approved stage of the lifecycle status)
-    pred_query = select(models.LoanPrediction).where(
-        models.LoanPrediction.application_id == app_uuid
-    )
-    pred_result = await db.execute(pred_query)
-    prediction = pred_result.scalars().first()
-
-    if not prediction or lifecycle.decision_for(application.lifecycle_status) != lifecycle.APPROVED:
-        raise HTTPException(status_code=400, detail="Documents can only be uploaded for approved loans")
-
-    from app.services.underwriting import check_editable
-    await check_editable(db, application)
+    user_id = current_user.id
+    await _approved_upload(db, app_uuid, user_id)
+    await db.rollback()  # release read transaction while decoding, scanning and running OCR
+    if not re.fullmatch(r"[A-Z_]{2,50}", document_type):
+        raise HTTPException(400, "Invalid document type")
     # Validate document number if provided
     from app.kyc.validator import validate_aadhaar, validate_pan
     if document_type in ["AADHAAR_FRONT", "AADHAAR_BACK"] and document_number:
@@ -94,10 +108,12 @@ async def upload_document(
     if file_size > 5 * 1024 * 1024:
         raise APIException(status_code=400, detail="File size exceeds 5MB limit", error_code="FILE_SIZE_EXCEEDED")
 
-    # Image Validation
+    await run_in_threadpool(validate_content, file_content, file.content_type)
     try:
         from app.kyc.validator import validate_document_image
-        validation_results = await run_in_threadpool(validate_document_image, file_content, include_ocr=False)
+        validation_results = {}
+        if file.content_type.startswith("image/"):
+            validation_results = await run_in_threadpool(validate_document_image, file_content, include_ocr=False)
         if 'error' in validation_results:
             raise APIException(status_code=400, detail="Image validation failed. Check the uploaded file.", error_code="IMAGE_VALIDATION_FAILED")
         if validation_results.get('image_quality', {}).get('status') == 'POOR':
@@ -106,12 +122,14 @@ async def upload_document(
         validation_results = {'image_quality': {'score': 20, 'status': 'GOOD'}}
 
     try:
-        name, key = await store_kyc(current_user.id, app_uuid, file.content_type, file_content)
+        from app.kyc.ocr import persist_ocr_result, run_ocr
+        ocr_data = await run_ocr(file_content, mime_type=file.content_type, document_type=document_type)
+        name, key = await store_kyc(user_id, app_uuid, file.content_type, file_content)
 
-        # Create document record
+        application = await _approved_upload(db, app_uuid, user_id, lock=True)
         doc = models.KYCDocument(
             application_id=app_uuid,
-            user_id=current_user.id,
+            user_id=user_id,
             document_type=document_type,
             file_name=name,
             file_path=key,
@@ -123,8 +141,6 @@ async def upload_document(
         db.add(doc)
         await db.flush()  # assigns doc.id for the audit event
 
-        from app.kyc.ocr import persist_ocr_result, run_ocr
-        ocr_data = await run_ocr(file_content, mime_type=file.content_type, document_type=document_type)
         if file.content_type and file.content_type.startswith("image/"):
             text = ocr_data.get("masked_raw_text") or ""
             doc.verification_details = {**validation_results, "ocr": {
@@ -134,16 +150,16 @@ async def upload_document(
 
         # Log audit
         await log_audit(
-            db, current_user.id,
+            db, user_id,
             models.AuditAction.DOCUMENT_UPLOADED,
             "kyc_document",
             doc.id,
-            f"Uploaded {document_type} document: {file.filename}",
+            "Uploaded KYC document",
             metadata={"file_size": file_size, "document_type": document_type},
             actor_type="customer",
         )
         await lifecycle.sync_kyc(
-            db, application, actor_type="customer", actor_id=current_user.id,
+            db, application, actor_type="customer", actor_id=user_id,
             trigger="document_uploaded", details={"document_id": doc.id},
         )
         from app.kyc.status import recompute_kyc_status
@@ -203,7 +219,7 @@ async def get_documents(
 async def verify_document(
     document_id: str,
     verification: schemas.KYCVerifyRequest,
-    current_admin: models.AdminUser = Depends(auth.get_current_admin),
+    current_admin: models.AdminUser = Depends(auth.require_permission("kyc.review", fresh=True)),
     db: AsyncSession = Depends(database.get_db)
 ):
     """Officer verification of document (admin token only)"""
@@ -239,7 +255,7 @@ async def verify_document(
         "kyc_document",
         document.id,
         f"{verification.status}: {document.document_type}",
-        metadata={"notes": verification.notes, "verified_count": rollup["verified_count"]},
+        metadata={"verified_count": rollup["verified_count"]},
         actor_type="admin",
     )
     # KYC_SUBMITTED -> KYC_VERIFIED (and on to the agreement stages), or back to KYC_PENDING on a rejection
@@ -279,7 +295,7 @@ async def get_kyc_status(
     uploaded_count = len(documents)
     verified_count = len([d for d in documents if d.verification_status == "VERIFIED"])
 
-    from app.kyc.ocr import load_ocr_map
+    from app.kyc.ocr import mask_fields, load_ocr_map
     ocr_map = await load_ocr_map(db, [d.id for d in documents])
     from app.kyc.status import recompute_kyc_status
     rollup = await recompute_kyc_status(db, application.id, kyc_tracking)
@@ -314,7 +330,7 @@ async def get_kyc_status(
                 "verification_status": d.verification_status,
                 "uploaded_at": d.uploaded_at.isoformat(),
                 "ocr_status": ocr_map[d.id].status if d.id in ocr_map else None,
-                "extracted_fields": ocr_map[d.id].extracted_fields if d.id in ocr_map else {},
+                "extracted_fields": mask_fields(ocr_map[d.id].extracted_fields) if d.id in ocr_map else {},
             }
             for d in documents
         ]
@@ -460,7 +476,7 @@ async def link_previous_document(
     db.add(new_doc)
     await db.flush()  # assigns new_doc.id for the audit event
 
-    from app.kyc.ocr import load_ocr_map, persist_ocr_result
+    from app.kyc.ocr import mask_fields, load_ocr_map, persist_ocr_result
     src_ocr = (await load_ocr_map(db, [source_doc.id])).get(source_doc.id)
     if src_ocr is not None:
         await persist_ocr_result(
@@ -472,9 +488,9 @@ async def link_previous_document(
                 "engine": src_ocr.engine,
                 "engine_version": src_ocr.engine_version,
                 "confidence": src_ocr.confidence,
-                "extracted_fields": src_ocr.extracted_fields,
-                "masked_raw_text": src_ocr.masked_raw_text,
-                "error_message": src_ocr.error_message,
+                "extracted_fields": mask_fields(src_ocr.extracted_fields),
+                "masked_raw_text": "",
+                "error_message": None,
             },
         )
 
@@ -541,8 +557,9 @@ async def upload_kyc_document(
     Accepts: PDF, JPG, PNG. Max 5MB.
     Validates all 4 required documents.
     """
+    user_id = current_user.id
     application, prediction, kyc_tracking = await verify_kyc_eligibility(
-        application_id, current_user.id, db
+        application_id, user_id, db
     )
 
     from app.services.underwriting import check_editable
@@ -575,6 +592,8 @@ async def upload_kyc_document(
     if existing_doc:
         raise HTTPException(status_code=400, detail=f"{document_category} already uploaded")
 
+    loan_id = application.id
+    await db.rollback()
     # Validate file
     if not file:
         raise HTTPException(status_code=400, detail="No file provided")
@@ -589,14 +608,35 @@ async def upload_kyc_document(
     if file_size > 5 * 1024 * 1024:  # 5MB
         raise HTTPException(status_code=400, detail="File size exceeds 5MB limit")
 
+    await run_in_threadpool(validate_content, file_content, file.content_type)
+    from app.kyc.ocr import persist_ocr_result, run_ocr
+    ocr_data = await run_ocr(file_content, mime_type=file.content_type, document_type=doc_type_full)
     unique_filename, file_path = await store_kyc(
-        current_user.id, application.id, file.content_type, file_content
+        user_id, loan_id, file.content_type, file_content
     )
+
+    await db.execute(select(models.LoanApplication.id).where(
+        models.LoanApplication.id == loan_id).with_for_update())
+    application, prediction, kyc_tracking = await verify_kyc_eligibility(
+        application_id, user_id, db
+    )
+
+    await check_editable(db, application)
+    # Check if document already uploaded
+    existing_query = select(models.KYCDocument).where(
+        models.KYCDocument.application_id == application.id,
+        models.KYCDocument.document_type == doc_type_full
+    )
+    result = await db.execute(existing_query)
+    existing_doc = result.scalars().first()
+
+    if existing_doc:
+        raise HTTPException(status_code=400, detail=f"{document_category} already uploaded")
 
     # Create document record
     doc = models.KYCDocument(
         application_id=application.id,
-        user_id=current_user.id,
+        user_id=user_id,
         document_type=doc_type_full,
         file_name=unique_filename,
         file_path=file_path,
@@ -607,8 +647,6 @@ async def upload_kyc_document(
     db.add(doc)
     await db.flush()  # assigns doc.id for the audit event
 
-    from app.kyc.ocr import persist_ocr_result, run_ocr
-    ocr_data = await run_ocr(file_content, mime_type=file.content_type, document_type=doc_type_full)
     await persist_ocr_result(db, document_id=doc.id, application_id=application.id, ocr_data=ocr_data)
 
     # Update KYC tracking
@@ -619,7 +657,7 @@ async def upload_kyc_document(
 
     # Log audit
     await log_audit(
-        db, current_user.id,
+        db, user_id,
         models.AuditAction.DOCUMENT_UPLOADED,
         entity_type="kyc_document",
         entity_id=doc.id,
@@ -629,7 +667,7 @@ async def upload_kyc_document(
     )
     # APPROVED -> KYC_PENDING on the first upload; KYC_SUBMITTED once every required type is uploaded
     await lifecycle.sync_kyc(
-        db, application, actor_type="customer", actor_id=current_user.id,
+        db, application, actor_type="customer", actor_id=user_id,
         trigger="document_uploaded", details={"document_id": doc.id},
     )
 
@@ -697,7 +735,7 @@ async def delete_kyc_document(
         entity_type="kyc_document",
         entity_id=document.id,
         description=f"Deleted {document.document_type} document from KYC",
-        metadata={"file_name": document.file_name},
+        metadata={},
         actor_type="customer",
     )
 
@@ -1041,15 +1079,38 @@ async def analyze_mock_statement(
         return {"error": "Statement analysis is unavailable"}
 
 
+async def _owned_content(path, owner):
+    key = await run_in_threadpool(borrower_upload_key, path, owner)
+    if not key:
+        raise HTTPException(404, "Document unavailable")
+    return await read_kyc(key)
+
+
+async def _legacy_cloudinary(path):
+    import httpx
+    try:
+        async with httpx.AsyncClient(timeout=15, follow_redirects=False) as client:
+            async with client.stream("GET", path) as response:
+                if response.status_code != 200:
+                    raise HTTPException(502, "Legacy document unavailable")
+                data = bytearray()
+                async for chunk in response.aiter_bytes():
+                    if len(data) + len(chunk) > 5 * 1024 * 1024:
+                        raise HTTPException(400, "Document too large")
+                    data.extend(chunk)
+                return bytes(data)
+    except httpx.HTTPError:
+        raise HTTPException(502, "Legacy document unavailable") from None
+
+
 @router.post("/api/validate-document-ocr")
 async def validate_document_with_external_ocr(
     document_id: str,
-    admin = Depends(auth.require_admin()),
+    admin = Depends(auth.require_permission("kyc.review", fresh=True)),
     db: AsyncSession = Depends(database.get_db)
 ):
     """Run local Tesseract OCR on a KYC document (local file or Cloudinary URL) without auto-verifying."""
     from uuid import UUID as PyUUID
-    import httpx
     from app.kyc.ocr import persist_ocr_result, run_ocr
 
     try:
@@ -1063,20 +1124,18 @@ async def validate_document_with_external_ocr(
     if not document:
         raise HTTPException(status_code=404, detail="Document not found")
 
-    file_bytes: bytes
-    mime_type = document.mime_type
-    if document.file_path and (document.file_path.startswith("http://") or document.file_path.startswith("https://")):
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            resp = await client.get(document.file_path)
-            if resp.status_code != 200:
-                raise HTTPException(status_code=502, detail=f"Failed to fetch remote document ({resp.status_code})")
-            file_bytes = resp.content
-    elif document.file_path:
-        file_bytes = await read_kyc(document.file_path)
+    path, owner = document.file_path, document.user_id
+    mime_type, kind = document.mime_type, document.document_type
+    await db.rollback()
+    if path and path.startswith("https://res.cloudinary.com/"):
+        file_bytes = await _legacy_cloudinary(path)
     else:
-        raise HTTPException(status_code=404, detail="Document file not found")
-
-    ocr_data = await run_ocr(file_bytes, mime_type=mime_type, document_type=document.document_type or "")
+        file_bytes = await _owned_content(path, owner)
+    await run_in_threadpool(validate_content, file_bytes, mime_type)
+    ocr_data = await run_ocr(file_bytes, mime_type=mime_type, document_type=kind or "")
+    document = await db.get(models.KYCDocument, doc_uuid, with_for_update=True)
+    if not document or document.user_id != owner or document.file_path != path:
+        raise HTTPException(409, "Document changed")
     await persist_ocr_result(db, document_id=document.id, application_id=document.application_id, ocr_data=ocr_data)
     await db.commit()
 
@@ -1187,7 +1246,7 @@ async def verify_bank(
 @router.get("/admin/documents")
 async def get_all_documents(
     status: str = None,
-    admin = Depends(auth.require_admin()),
+    admin = Depends(auth.require_permission("kyc.review")),
     db: AsyncSession = Depends(database.get_db)
 ):
     """
@@ -1207,7 +1266,7 @@ async def get_all_documents(
     result = await db.execute(query)
     rows = result.all()
 
-    from app.kyc.ocr import load_ocr_map
+    from app.kyc.ocr import mask_fields, load_ocr_map
     ocr_map = await load_ocr_map(db, [doc.id for doc, _, _ in rows])
 
     return [{
@@ -1223,7 +1282,7 @@ async def get_all_documents(
         "tracking_id": str(app.id)[:8].upper(),
         "loan_amount": app.loan_amount,
         "ocr_status": ocr_map[doc.id].status if doc.id in ocr_map else None,
-        "extracted_fields": ocr_map[doc.id].extracted_fields if doc.id in ocr_map else {},
+        "extracted_fields": mask_fields(ocr_map[doc.id].extracted_fields) if doc.id in ocr_map else {},
     } for doc, user, app in rows]
 
 
@@ -1232,7 +1291,7 @@ async def verify_document_admin(
     document_id: str,
     status: str,
     notes: str = None,
-    admin = Depends(auth.require_admin()),
+    admin = Depends(auth.require_permission("kyc.review", fresh=True)),
     db: AsyncSession = Depends(database.get_db)
 ):
     """
@@ -1279,7 +1338,7 @@ async def verify_document_admin(
         entity_type="kyc_document",
         entity_id=document.id,
         description=f"Document {status.upper()}: {document.document_type}",
-        metadata={"notes": notes, "verified_count": verified_count},
+        metadata={"verified_count": verified_count},
         actor_type="admin",
     )
     # KYC_SUBMITTED -> KYC_VERIFIED once every required type is VERIFIED (and on to the
@@ -1306,7 +1365,7 @@ async def verify_document_admin(
 @router.get("/admin/documents/{document_id}/view")
 async def view_document_admin(
     document_id: str,
-    admin = Depends(auth.require_admin()),
+    admin = Depends(auth.require_permission("kyc.review", fresh=True)),
     db: AsyncSession = Depends(database.get_db)
 ):
     """
@@ -1315,7 +1374,6 @@ async def view_document_admin(
     """
     from uuid import UUID as PyUUID
     from fastapi.responses import Response
-    from urllib.parse import quote
 
     try:
         doc_uuid = PyUUID(document_id)
@@ -1331,8 +1389,12 @@ async def view_document_admin(
 
     if not document.file_path or document.file_path.startswith(("http://", "https://")):
         raise HTTPException(404, "Document unavailable")
-    data = await read_kyc(document.file_path)
-    filename = quote(document.file_name or "document", safe="")
+    data = await _owned_content(document.file_path, document.user_id)
+    await log_audit(db, admin.id, "DOCUMENT_DOWNLOADED", "kyc_document", document.id,
+                    "Viewed KYC document", actor_type="admin")
+    await db.commit()
+    filename = f"{doc_uuid}." + {"application/pdf": "pdf", "image/png": "png",
+                                "image/jpeg": "jpg", "image/jpg": "jpg"}.get(document.mime_type, "bin")
     return Response(data, media_type=document.mime_type, headers={
         "Content-Disposition": f"attachment; filename*=UTF-8''{filename}",
         "Cache-Control": "private, no-store",
