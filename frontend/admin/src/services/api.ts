@@ -161,6 +161,8 @@ export interface DisbursementCheck {
 
 /** Body of POST /admin/disbursements/{id} with HTTP 200 (also for a repeated Idempotency-Key). */
 export interface DisbursementResult {
+    attempt_id?: string;
+    amount_paise?: number;
     message: string;
     disbursement_id: string;
     application_id: string;
@@ -337,15 +339,15 @@ export const adminApi = {
     getTimeline: (id: string) =>
         apiFetch<AdminLifecycleTimeline>(`/admin/applications/${encodeURIComponent(id)}/timeline`),
 
-    updateApplicationDecision: (id: string, decision: string, justification: string) =>
+    updateApplicationDecision: (id: string, decision: string, justification: string, revision: string) =>
         apiFetch<{ message: string; decision: string; application_id: string }>(
-            `/admin/applications/${id}/decision?decision=${encodeURIComponent(decision)}&justification=${encodeURIComponent(justification)}`,
+            `/admin/applications/${id}/decision?expected_revision=${encodeURIComponent(revision)}&decision=${encodeURIComponent(decision)}&justification=${encodeURIComponent(justification)}`,
             { method: 'PUT' }
         ),
 
-    requestDocuments: (id: string, documentTypes: string, message: string, requireOfficeVisit: boolean) =>
+    requestDocuments: (id: string, documentTypes: string, message: string, requireOfficeVisit: boolean, revision: string) =>
         apiFetch<{ message: string; documents_requested: string[]; office_visit_required: boolean }>(
-            `/admin/applications/${id}/request-documents?document_types=${encodeURIComponent(documentTypes)}&message=${encodeURIComponent(message)}&require_office_visit=${requireOfficeVisit}`,
+            `/admin/applications/${id}/request-documents?expected_revision=${encodeURIComponent(revision)}&document_types=${encodeURIComponent(documentTypes)}&message=${encodeURIComponent(message)}&require_office_visit=${requireOfficeVisit}`,
             { method: 'POST' }
         ),
 

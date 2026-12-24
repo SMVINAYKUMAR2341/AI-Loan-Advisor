@@ -40,6 +40,12 @@ type Asset = Partial<Record<keyof typeof assetFields, string>> & {
   financed: boolean;
 };
 export type Person = {
+  guest?: boolean;
+  relationship?: string;
+  entry?: "self" | "prefill";
+  sharing_declined?: string;
+  replaceable?: boolean;
+  note?: string;
   name?: string;
   spouse: boolean;
   invited?: string;
@@ -57,6 +63,8 @@ export type Person = {
   details: string;
 };
 export type CaseData = {
+  sms_available?: boolean;
+  marital_status?: string;
   version: number;
   stage: string;
   product: string;
@@ -65,6 +73,8 @@ export type CaseData = {
   editable: boolean;
   secured: boolean;
   amount: number;
+  months: number;
+  rate: number;
   emi: number;
   details: Intake["details"];
   debts: Debt[];
@@ -86,7 +96,7 @@ export type CaseData = {
 export function roleName(key: string, p: Person, d?: CaseData) {
   const asset = d?.assets[key.slice(0, -6)];
   return (
-    (p.spouse ? "Spouse · " : "") +
+    (p.relationship ? p.relationship + " · " : p.spouse ? "Spouse · " : "") +
     (key.endsWith("-owner") ? "Asset owner · " + (asset?.description || "pledge") : key)
   );
 }

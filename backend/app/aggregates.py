@@ -27,6 +27,7 @@ from typing import Any, Optional
 from sqlalchemy import and_, func, literal_column, not_, or_, select
 
 from app import models
+from app.services.review_scope import in_queue
 from app import lifecycle
 from app.disbursement import BUSINESS_TZ
 
@@ -106,7 +107,7 @@ async def decision_counts(db) -> dict[str, int]:
     """Applications per derived decision; an application without one counts under its status."""
     status = models.LoanApplication.lifecycle_status
     counts: dict[str, int] = {}
-    for lifecycle_status, count in (await db.execute(select(status, func.count()).group_by(status))).all():
+    for lifecycle_status, count in (await db.execute(select(status, func.count()).where(in_queue()).group_by(status))).all():
         decision = lifecycle.decision_for(lifecycle_status, lifecycle_status)
         counts[decision] = counts.get(decision, 0) + count
     return counts
@@ -171,7 +172,7 @@ async def monthly_trends(
     created = models.LoanApplication.created_at
     month = _month_of(created)
     for month_start, count in (
-        await db.execute(select(month, func.count()).where(created >= start).group_by(month))
+        await db.execute(select(month, func.count()).where(created >= start, in_queue()).group_by(month))
     ).all():
         add(month_start, "applications", count)
 
@@ -255,7 +256,7 @@ async def landing_stats(db) -> dict[str, Any]:
     processed = await db.scalar(
         select(func.count())
         .select_from(models.LoanApplication)
-        .where(models.LoanApplication.lifecycle_status != lifecycle.SUBMITTED)
+        .where(models.LoanApplication.lifecycle_status != lifecycle.SUBMITTED, in_queue())
     )
     figures = {
         "applications_processed": int(processed or 0),

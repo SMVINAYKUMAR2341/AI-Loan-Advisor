@@ -121,17 +121,18 @@ def scale(k, opts, hpa):
     return low, high
 
 
-def wait_for_api(k, low, high):
+def wait_for_capacity(k, name, low, high):
     # Rollout status alone can succeed before the HPA has reconciled the new minimum.
-    k("wait", "--for=condition=ScalingActive", "hpa/api", "--timeout=5m")
+    k("wait", "--for=condition=ScalingActive", f"hpa/{name}", "--timeout=5m")
     deadline = time.monotonic() + 300
     while time.monotonic() < deadline:
-        api = json.loads(k("get", "deployment", "api", "-o", "json", capture=True))
-        if low <= api["spec"]["replicas"] <= high and api.get("status", {}).get("availableReplicas", 0) >= low:
-            k("rollout", "status", "deployment/api", "--timeout=5m")
+        deployment = json.loads(k("get", "deployment", name, "-o", "json", capture=True))
+        if (low <= deployment["spec"]["replicas"] <= high
+                and deployment.get("status", {}).get("availableReplicas", 0) >= low):
+            k("rollout", "status", f"deployment/{name}", "--timeout=5m")
             return
         time.sleep(5)
-    raise SystemExit("API capacity did not converge. Check metrics and worker capacity.")
+    raise SystemExit(f"{name} capacity did not converge. Check metrics and worker capacity.")
 
 
 def prepare_chart(opts, installed=None, preflight=False):
@@ -330,7 +331,22 @@ def release(opts):
             if not live:
                 raise SystemExit("Helm completed but the API autoscaler is missing.")
             low, high = live["spec"]["minReplicas"], live["spec"]["maxReplicas"]
-        wait_for_api(k, low, high)
+        wait_for_capacity(k, "api", low, high)
+        if action != "scale":
+            # Helm readiness alone can succeed with one pod and an inactive HPA.
+            autoscalers = json.loads(k("get", "hpa", "-o", "json", capture=True))
+            for item in autoscalers["items"]:
+                owner = item["metadata"].get("annotations", {})
+                if (owner.get("meta.helm.sh/release-name") != "loan"
+                        or owner.get("meta.helm.sh/release-namespace") != ns):
+                    continue
+                name = item["metadata"]["name"]
+                if name == "api":
+                    continue
+                spec = item["spec"]
+                if spec["scaleTargetRef"] != {"apiVersion": "apps/v1", "kind": "Deployment", "name": name}:
+                    raise SystemExit(f"Unexpected autoscaler target for {name}.")
+                wait_for_capacity(k, name, spec["minReplicas"], spec["maxReplicas"])
 
 
 if __name__ == "__main__":

@@ -55,7 +55,7 @@ interface LoanApp {
 
 export default function LoanApplications() {
   const [searchQuery, setSearchQuery] = useState('');
-  const [statusFilter, setStatusFilter] = useState<string>('all');
+  const [statusFilter, setStatusFilter] = useState<string>('work');
   const navigate = useNavigate();
   const { data: loans = [], isPending: loading, isError, refetch, isFetching } =
     useAdminFeed<LoanApp[]>("applications", () => adminApi.getApplications());
@@ -66,7 +66,10 @@ export default function LoanApplications() {
       loan.customer_name.toLowerCase().includes(searchQuery.toLowerCase()) ||
       loan.id.toLowerCase().includes(searchQuery.toLowerCase()) ||
       (loan.tracking_id && loan.tracking_id.toLowerCase().includes(searchQuery.toLowerCase()));
-    const matchesStatus = statusFilter === 'all' || (loan.lifecycle_status || loan.decision) === statusFilter;
+    const stage = loan.lifecycle_status || loan.decision;
+    const matchesStatus = statusFilter === 'work'
+      ? ["PENDING_REVIEW", "DOCUMENTS_REQUIRED", "KYC_SUBMITTED", "KYC_VERIFIED", "AGREEMENT_SIGNED"].includes(stage)
+      : statusFilter === 'all' || stage === statusFilter;
     return matchesSearch && matchesStatus;
   });
 
@@ -82,7 +85,7 @@ export default function LoanApplications() {
               </div>
               <div>
                 <h1 className="text-2xl font-bold text-white">Loan Applications</h1>
-                <p className="text-gray-400">Manage and process loan applications</p>
+                <p className="text-gray-400">Review submitted applications and track existing loans. Incomplete customer files stay off this list.</p>
               </div>
             </div>
             <div>
@@ -115,7 +118,8 @@ export default function LoanApplications() {
                     <SelectValue placeholder="Filter by status" />
                   </SelectTrigger>
                   <SelectContent className="bg-gray-800 border-gray-700">
-                    <SelectItem value="all">All Status</SelectItem>
+                    <SelectItem value="work">Officer queue</SelectItem>
+                    <SelectItem value="all">All submitted</SelectItem>
                     {Object.entries(STATUS_LABELS).map(([key, label]) => (
                       <SelectItem key={key} value={key}>{label}</SelectItem>
                     ))}
@@ -133,7 +137,7 @@ export default function LoanApplications() {
               <div className="p-2 bg-blue-500/20 rounded-lg">
                 <TrendingUp className="h-4 w-4 text-blue-400" />
               </div>
-              All Applications
+              Submitted applications
             </CardTitle>
           </CardHeader>
           <CardContent>
@@ -162,7 +166,7 @@ export default function LoanApplications() {
                   ) : filteredLoans.length === 0 ? (
                     <TableRow>
                       <TableCell colSpan={9} className="text-center py-8 text-gray-400">
-                        No loan applications found
+                        No submitted applications match this view
                       </TableCell>
                     </TableRow>
                   ) : filteredLoans.map((loan) => (

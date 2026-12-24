@@ -1,18 +1,17 @@
+from app.services.assessment_view import current_prediction
+from app.services.audit import log_audit
 from app import lifecycle
 from app.services import underwriting
 from app.services.security_policy import Intake
-from app.core.errors import APIException
 from app.core.idempotency import IDEMPOTENCY_KEY_HEADER
 from app.core.idempotency import IDEMPOTENCY_KEY_MAX_LENGTH
 from app.core.idempotency import IDEMPOTENT_REPLAYED_HEADER
 from app.core.idempotency import request_fingerprint
-from app.services.audit import log_audit
 from app.services.inference import _analyze_loan
 from app.services.inference import run_prediction_with_backpressure
 from fastapi import APIRouter, Query
-from sqlalchemy import exists, tuple_
+from sqlalchemy import delete, exists, tuple_
 from typing import Annotated
-from fastapi import Body
 from fastapi import Depends
 from fastapi import HTTPException
 from fastapi import Header
@@ -24,6 +23,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 from typing import List
 from typing import Optional
+from sqlalchemy import text
 from uuid import UUID
 from app.core import auth
 from app import database
@@ -53,8 +53,16 @@ async def get_my_loan_applications(
             la.id, la.loan_amount, la.loan_purpose, la.created_at, la.loan_duration,
             la.features_json -> 'joint_requested' AS joint_requested,
             la.features_json -> 'underwriting' AS underwriting,
+            la.features_json -> 'review_submitted' AS review_submitted,
+            (la.lifecycle_status = 'PENDING_REVIEW'
+             AND la.features_json @> '{"underwriting": true}'
+             AND NOT (la.features_json ? 'review_submitted')
+             AND NOT EXISTS (SELECT 1 FROM officer_reviews r WHERE r.application_id = la.id)) AS can_delete,
             la.features_json -> 'coapplicant_income' AS coapplicant_income,
-            la.lifecycle_status, lp.approval_probability, lp.interest_rate, lp.emi,
+            la.lifecycle_status,
+            COALESCE((la.features_json #>> '{revision_prediction,approval_probability}')::float, lp.approval_probability) as approval_probability,
+            COALESCE((la.features_json #>> '{revision_prediction,interest_rate,annual}')::float, lp.interest_rate) as interest_rate,
+            COALESCE((la.features_json #>> '{revision_prediction,emi,monthly}')::float, lp.emi) as emi,
             COALESCE(kyc.overall_status, 'NOT_STARTED') as kyc_status
         FROM loan_applications la
         LEFT OUTER JOIN loan_predictions lp ON la.id = lp.application_id
@@ -70,6 +78,8 @@ async def get_my_loan_applications(
         "loan_amount": float(row.loan_amount) if row.loan_amount else 0,
         "loan_purpose": row.loan_purpose,
         "underwriting": bool(row.underwriting),
+        "review_submitted": bool(row.review_submitted),
+        "can_delete": bool(row.can_delete),
         "joint_requested": lifecycle.joint_requested({
             "joint_requested": row.joint_requested,
             "coapplicant_income": row.coapplicant_income,
@@ -88,6 +98,64 @@ async def get_my_loan_applications(
         "tenure": int(row.loan_duration) if row.loan_duration else 0,
         "kyc_status": row.kyc_status
     } for row in rows]
+
+
+@router.delete("/loan-applications/{application_id}")
+async def delete_assessment(application_id: UUID, user=Depends(auth.get_current_user),
+                            db: AsyncSession = Depends(database.get_db)):
+    """Discard a private assessment; serialize against submission and review."""
+    from app.services.participant_otp import Challenge
+    loan = await db.scalar(select(models.LoanApplication).where(
+        models.LoanApplication.id == application_id, models.LoanApplication.user_id == user.id
+    ).with_for_update())
+    if not loan:
+        raise HTTPException(404, "Assessment unavailable")
+    # A false marker means a previously submitted file was returned for corrections.
+    if (loan.lifecycle_status != lifecycle.PENDING_REVIEW or not underwriting.enabled(loan)
+            or "review_submitted" in (loan.features_json or {}) or await db.scalar(
+                select(exists().where(models.OfficerReview.application_id == application_id)))):
+        raise HTTPException(409, "Only assessments that have never entered review can be deleted.")
+    try:
+        from app.models.joint import JointInvitation
+        from app.utils import storage
+        from starlette.concurrency import run_in_threadpool
+        paths = (await db.scalars(select(models.KYCDocument.file_path).where(
+            models.KYCDocument.application_id == application_id,
+            models.KYCDocument.user_id == user.id))).all()
+        keys = set()
+        for path in paths:
+            key = storage.borrower_upload_key(path, user.id)
+            if key and key.startswith(f"uploads/{user.id}/{application_id}/") and not await db.scalar(
+                select(exists().where(models.KYCDocument.application_id != application_id,
+                                      models.KYCDocument.file_path.in_([key, path])))):
+                keys.add(key)
+        # Retire obsolete deletion requests only for this owner's never-submitted draft.
+        await db.execute(delete(models.DeletionRequest).where(
+            models.DeletionRequest.application_id == application_id,
+            models.DeletionRequest.user_id == user.id))
+        for model in (models.OCRResult, models.KYCDocument, models.KYCStatusTracking,
+                      models.BankAccountDetails, models.ReportQrToken, models.Notification,
+                      Challenge, underwriting.Recipient, underwriting.Evidence, underwriting.Record,
+                      underwriting.Case, JointInvitation):
+            await db.execute(delete(model).where(model.application_id == application_id))
+        await db.execute(text("SELECT set_config('loan.discard_scope', :scope, true)"),
+                         {"scope": f"{user.id}/{application_id}"})
+        await db.execute(delete(models.LoanPrediction).where(models.LoanPrediction.application_id == application_id))
+        await db.execute(delete(models.LoanApplication).where(
+            models.LoanApplication.id == application_id, models.LoanApplication.user_id == user.id))
+        await log_audit(db, user.id, "ASSESSMENT_DELETED", "loan_application", application_id,
+                        "Customer deleted an unsubmitted assessment", actor_type="customer")
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()
+        raise HTTPException(409, "A linked record prevents deletion. Your application has been kept.") from None
+    cleanup_pending = False
+    for key in keys:
+        try:
+            await run_in_threadpool(storage.delete_upload, key)
+        except Exception:
+            cleanup_pending = True
+    return {"deleted": True, "cleanup_pending": cleanup_pending}
 
 
 @router.get("/loan-applications/{application_id}/timeline")
@@ -110,86 +178,6 @@ async def get_my_application_timeline(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Application not found")
     events = await lifecycle.timeline_events(db, application.id)
     return lifecycle.timeline_response(application, events, for_admin=False)
-
-
-@router.post("/loan-applications/{application_id}/request-delete")
-async def request_application_deletion(
-    application_id: str,
-    reason: str = Body(..., embed=True),
-    user: models.User = Depends(auth.get_current_user),
-    db: AsyncSession = Depends(database.get_db)
-):
-    """
-    Submit a deletion request for a loan application.
-    Users can request deletion, but admin must approve.
-    """
-    try:
-        app_uuid = uuid.UUID(application_id)
-    except ValueError:
-        raise APIException(status_code=400, detail="Invalid application ID", error_code="INVALID_APPLICATION_ID")
-
-    # Verify the application belongs to this user
-    query = select(models.LoanApplication).where(
-        models.LoanApplication.id == app_uuid,
-        models.LoanApplication.user_id == user.id
-    )
-    result = await db.execute(query)
-    application = result.scalar_one_or_none()
-
-    if not application:
-        raise HTTPException(status_code=404, detail="Application not found")
-
-    # Check if application is already disbursed
-    if lifecycle.decision_for(application.lifecycle_status) == lifecycle.DISBURSED:
-        raise HTTPException(
-            status_code=400,
-            detail="Cannot delete disbursed applications. Please contact support."
-        )
-
-    # Check if there's already a pending deletion request
-    existing_query = select(models.DeletionRequest).where(
-        models.DeletionRequest.application_id == app_uuid,
-        models.DeletionRequest.status == "PENDING"
-    )
-    existing_result = await db.execute(existing_query)
-    existing_request = existing_result.scalar_one_or_none()
-
-    if existing_request:
-        raise HTTPException(
-            status_code=400,
-            detail="A deletion request for this application is already pending"
-        )
-
-    # Create the deletion request
-    deletion_request = models.DeletionRequest(
-        application_id=app_uuid,
-        user_id=user.id,
-        reason=reason,
-        status="PENDING"
-    )
-
-    db.add(deletion_request)
-
-    # Log the action; it commits together with the deletion request
-    await log_audit(
-        db, user.id,
-        "request_application_deletion",
-        entity_type="loan_application",
-        entity_id=app_uuid,
-        description=f"User requested deletion of application {str(app_uuid)[:8].upper()}",
-        metadata={"reason": reason},
-        actor_type="customer",
-        category="LOAN",
-        severity="INFO",
-    )
-
-    await db.commit()
-
-    return {
-        "message": "Deletion request submitted successfully",
-        "request_id": str(deletion_request.id),
-        "status": "PENDING"
-    }
 
 
 async def _replay_loan_application(
@@ -353,6 +341,8 @@ async def submit_loan_application(
         # Do not hold an inserted row or a checked-out DB connection during CPU work.
         await db.commit()
         result = await run_prediction_with_backpressure(_analyze_loan, features)
+        features["approval_inference"] = {k: v for k, v in (result.get("inference_metadata") or {}).items()
+                                          if k in {"fallback_reason", "score_validation", "validated_approval_probability"}}
         features["underwriting"] = True
         features["participant_workflow"] = application.intake is not None
 
@@ -621,7 +611,7 @@ async def get_application_detail(
         models.LoanPrediction.application_id == application.id
     )
     pred_result = await db.execute(pred_query)
-    prediction = pred_result.scalars().first()
+    prediction = current_prediction(application, pred_result.scalars().first())
 
     if not prediction:
         raise HTTPException(status_code=404, detail="Prediction not found")

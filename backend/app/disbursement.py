@@ -259,14 +259,15 @@ def _kyc_check(documents, codes: Sequence[str]) -> Check:
     return Check(code, label, True, "Every required KYC document is verified: " + ", ".join(codes) + ".")
 
 
-def _bank_check(account) -> Check:
+async def _bank_check(db, account) -> Check:
     code, label = "BANK_ACCOUNT_VERIFIED", "Borrower bank account verified"
     if account is None:
         return Check(code, label, False, "The customer has not added a bank account for this application.")
     described = f"{account.bank_name} account {account.account_number_masked} (IFSC {account.ifsc_code})"
     if account.requires_reentry:
         return Check(code, label, False, "The customer must re-enter and verify the bank account before disbursement.")
-    if not account.is_verified:
+    from app.kyc.bank_review import bank_verified
+    if not await bank_verified(db, account):
         return Check(code, label, False, f"The bank account {described} is not verified.")
     return Check(code, label, True, f"The payout goes to the verified {described}.")
 
@@ -333,7 +334,7 @@ async def evaluate(db, application, *, lock=False) -> Evaluation:
         _lifecycle_check(application.lifecycle_status),
         _agreement_check(agreement, terms),
         _kyc_check(documents, get_settings().kyc_required_documents),
-        _bank_check(account),
+        await _bank_check(db, account),
         _not_disbursed_check(existing, int(instalments or 0)),
     )
     from app.services import underwriting
@@ -345,6 +346,14 @@ async def evaluate(db, application, *, lock=False) -> Evaluation:
     if underwriting.enabled(application):
         _, case = await underwriting.fetch(db, application)
         pending = underwriting.outstanding(application, case)
+        if case.get("offer") and agreement:
+            from app.services import offers
+            try:
+                offers.accepted(application, case, agreement)
+            except HTTPException as exc:
+                if exc.status_code not in (409, 422):
+                    raise
+                pending.append("Reconcile the signed agreement with the accepted offer")
         checks += (Check("UNDERWRITING", "Security and signatures", not pending,
                          ", ".join(pending) or "All requirements met"),)
     return Evaluation(
@@ -423,7 +432,7 @@ def schedule_summary(schedule: Sequence[Instalment]) -> dict:
     }
 
 
-def payout_account(account) -> Optional[dict]:
+def payout_account(account, verified) -> Optional[dict]:
     if account is None:
         return None
     return {
@@ -431,7 +440,7 @@ def payout_account(account) -> Optional[dict]:
         "account_number_masked": account.account_number_masked,
         "ifsc_code": account.ifsc_code,
         "account_holder_name": account.account_holder_name,
-        "is_verified": bool(account.is_verified),
+        "is_verified": verified,
     }
 
 
@@ -462,7 +471,8 @@ def check_response(evaluation: Evaluation) -> dict:
         "can_disburse": evaluation.can_disburse,
         "preconditions": [check.as_dict() for check in evaluation.checks],
         "unmet_preconditions": [check.as_dict() for check in evaluation.unmet],
-        "payout_account": payout_account(evaluation.bank_account),
+        "payout_account": payout_account(evaluation.bank_account, any(
+            check.code == "BANK_ACCOUNT_VERIFIED" and check.passed for check in evaluation.checks)),
         "principal": principal,
         "processing_fee": float(terms.processing_fee) if terms else None,
         "net_amount": float(terms.net_amount) if terms else None,

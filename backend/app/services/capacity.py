@@ -9,7 +9,10 @@ from starlette.concurrency import run_in_threadpool
 
 class AgreementDownloads:
     """Admit small batches before authentication opens a database transaction."""
-    path = re.compile(r"/(?:kyc|admin/applications)/[^/]+/agreement/download/?")
+    path = re.compile(
+        r"/(?:(?:kyc|admin/applications)/[^/]+/agreement/download"
+        r"|my-loans/[^/]+/agreement-draft)/?"
+    )
 
     def __init__(self, app, active=2, limit=100, timeout=150):
         self.app = app

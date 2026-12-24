@@ -1,6 +1,8 @@
+import { OfferPanel } from "../../../../shared/OfferPanel";
 import { ReportActions, hasIndependentSigning } from "../../../../shared/ReportActions";
 import { guardAction } from "../../../../shared/actionGate";
 import { useRef as useActionRef } from "react";
+import { BankReview } from "./BankReview";
 import { InstrumentReview } from "./InstrumentReview";
 import { JointStatus } from './JointStatus';
 import { SecurityReview } from './SecurityReview';
@@ -65,7 +67,7 @@ export default function LoanDetails() {
         setDocTypes('');
         setDocMessage('');
         setRequireOfficeVisit(false);
-    }, [id]);
+    }, [id, data?.review_revision]);
 
     const handleDecision = guardAction(activeActions, "handleDecision", async (decision: 'APPROVED' | 'REJECTED') => {
         if (!justification || justification.trim().length < 10) {
@@ -79,7 +81,7 @@ export default function LoanDetails() {
 
         setProcessing(true);
         try {
-            await adminApi.updateApplicationDecision(id!, decision, justification);
+            await adminApi.updateApplicationDecision(id!, decision, justification, data.review_revision);
             toast({
                 title: 'Success',
                 description: `Application ${decision.toLowerCase()} successfully.`,
@@ -109,7 +111,7 @@ export default function LoanDetails() {
 
         setProcessing(true);
         try {
-            await adminApi.requestDocuments(id!, docTypes, docMessage, requireOfficeVisit);
+            await adminApi.requestDocuments(id!, docTypes, docMessage, requireOfficeVisit, data.review_revision);
             toast({
                 title: 'Success',
                 description: 'Document request sent to customer.',
@@ -193,6 +195,8 @@ export default function LoanDetails() {
                 <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
                     {/* Left Column - Customer & Loan Info */}
                     <div className="lg:col-span-2 space-y-6">
+                        {application.underwriting && ["KYC_VERIFIED", "AGREEMENT_ISSUED", "AGREEMENT_SIGNED"].includes(lifecycleStatus ?? "") &&
+                            <OfferPanel applicationId={id!} mode="admin" token={localStorage.getItem("admin_token") ?? ""} onChanged={() => void fetchDetails()} />}
                         {application.underwriting && <SecurityReview key={id} id={id!}/>}
                         {/* Customer Information */}
                         <Card className="bg-gray-900/95 border-gray-700/50 rounded-2xl">
@@ -299,6 +303,8 @@ export default function LoanDetails() {
                             </CardContent>
                         </Card>
 
+                        <BankReview key={[id, data.bank_details?.bank_revision, data.bank_details?.proof_document_id, data.bank_details?.verification_status].join(":")}
+                            id={id!} bank={data.bank_details} documents={documents ?? []} paused={isError} refresh={fetchDetails} />
                         {/* KYC Documents */}
                         <Card className="bg-gray-900/95 border-gray-700/50 rounded-2xl">
                             <CardHeader>

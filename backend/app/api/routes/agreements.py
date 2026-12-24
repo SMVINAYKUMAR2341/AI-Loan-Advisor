@@ -3,7 +3,8 @@ from app import lifecycle
 from cryptography.fernet import InvalidToken
 from app.services import agreement_evidence as evidence
 from app.core.crypto import open_document, seal_document
-from app.services import underwriting
+from uuid import UUID, uuid4
+from app.services import underwriting, offers
 from app.kyc.eligibility import verify_kyc_eligibility
 from app.services.audit import log_audit
 from datetime import datetime
@@ -15,6 +16,7 @@ from fastapi import Request
 from fastapi import Response
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
+from sqlalchemy import text
 from app.services.agreement_compact import render_async
 from app.core import auth
 from app import database
@@ -36,6 +38,50 @@ async def agreement_officer(admin=Depends(auth.get_current_review_officer)):
 
 
 
+
+
+def check_terms(case, amount, rate, months, emi):
+    if case["roles"]:
+        underwriting.require(
+            (case["amount"], case["rate"], case["months"], case["emi"]) ==
+            (float(amount), float(rate), months, float(emi)),
+            "Participant terms differ from the sanction. Review and sign the current terms.",
+        )
+
+
+def consent_for(agreement):
+    from app.term_packet import CONSENT
+    if agreement.agreement_version == "v4.3":
+        return f"{CONSENT} Agreement ID {agreement.id}."
+    return CONSENT
+
+
+async def check_access(db, agreement, application=None):
+    signed = agreement.consent_given and (agreement.status or "").upper() == "SIGNED"
+    if signed and agreement.agreement_version != "v4.3":
+        return
+    if application is None:
+        application = await db.get(models.LoanApplication, agreement.application_id)
+        underwriting.require(application and application.user_id == agreement.user_id, "Application mismatch")
+        await lifecycle.lock_status(db, application)
+    underwriting.require(await db.scalar(select(models.LoanAgreement.id).where(
+        models.LoanAgreement.application_id == application.id,
+        models.LoanAgreement.id == agreement.id)), "Agreement superseded. Refresh the current terms.")
+    if not underwriting.enabled(application):
+        return
+    _, case = await underwriting.fetch(db, application)
+    if not signed or case.get("offer"):
+        offers.accepted(application, case, agreement)
+    if not signed:
+        await offers.unreserved(db, application)
+        await offers.replaceable(db, application, case, agreement)
+    if signed and "issued_participants" not in case and not case.get("disclosure_required"):
+        return  # Historical frozen record
+    underwriting.require_disclosures(case)
+    check_terms(case, agreement.loan_amount, agreement.interest_rate,
+                agreement.tenure_months, agreement.emi_amount)
+    underwriting.require(not case["roles"] or "issued_participants" in case,
+                         "Reissue the draft with participant disclosures")
 
 
 @router.get("/kyc/{application_id}/agreement")
@@ -64,38 +110,62 @@ async def get_loan_agreement(
     if not agreement and application.lifecycle_status in lifecycle.DISBURSED_STAGES:
         raise HTTPException(status_code=404, detail="No loan agreement is on file for this loan.")
 
+    if agreement:
+        await check_access(db, agreement, application)
     if not agreement:
-        # Generate agreement from prediction and application data
-        await underwriting.ready(db, application)
-        from decimal import Decimal
-        from app.disbursement import formula_emi, money
         from app.term_packet import current_packet
 
-        features = application.features_json or {}
-        loan_amount = application.loan_amount or features.get("loan_amount")
-        interest_rate = prediction.interest_rate
-        tenure_months = application.loan_duration or features.get("loan_duration")
-        if not loan_amount or loan_amount <= 0 or not tenure_months or tenure_months <= 0 or interest_rate is None or interest_rate < 0:
-            raise HTTPException(status_code=409, detail="Complete the sanctioned loan terms before issuing the agreement.")
-        emi = float(formula_emi(money(loan_amount), Decimal(str(interest_rate)), tenure_months))
-        processing_fee = float(money(money(loan_amount) * Decimal("0.02")))
-        case = None
+        agreement_id = uuid4()
+        case = offer = None
         security = "Refer to the sanction letter for any security requirements."
         if underwriting.enabled(application):
-            _, case = await underwriting.fetch(db, application)
+            await db.refresh(application, attribute_names=["loan_amount", "loan_duration"])
+            row, case = await underwriting.fetch(db, application)
+            await offers.unreserved(db, application)
+            await offers.replaceable(db, application, case, None)
+            offer = offers.accepted(application, case)
+            await underwriting.ready(db, application)
+            selected = offer["selection"]
+            loan_amount, interest_rate, tenure_months, emi, processing_fee = (
+                selected[k] for k in ("amount", "rate", "months", "emi", "fee")
+            )
+            offer["agreement_id"] = str(agreement_id)
+            case["issued_participants"] = {
+                key: person["signed_snapshot"] for key, person in case["roles"].items()
+            }
             collateral = ", ".join(f"{a['kind']} (ref {key})" for key,a in sorted(case["assets"].items()))
             roles = ", ".join(k if not k.endswith("-owner") else "asset owner" for k in case["roles"])
             security = f"Collateral: {collateral or 'none'}. Additional signers: {roles or 'none'}. Review {case['final']['at']}."
             if any(a["kind"] in ("Gold","Silver") for a in case["assets"].values()):
                 security += " By signing, I consent to the bank conducting surprise verification and assay of pledged metal during the loan, including in my absence. The pledge is due back on full repayment or settlement, within seven working days at the latest."
+            security += f" Offer version {offer['version']} accepted {offer['accepted_at']}."
+        else:
+            from decimal import Decimal
+            from app.disbursement import formula_emi, money
+
+            features = application.features_json or {}
+            loan_amount = application.loan_amount or features.get("loan_amount")
+            interest_rate = prediction.interest_rate
+            tenure_months = application.loan_duration or features.get("loan_duration")
+            if not loan_amount or loan_amount <= 0 or not tenure_months or tenure_months <= 0 or interest_rate is None or interest_rate < 0:
+                raise HTTPException(409, "Complete the sanctioned loan terms before issuing the agreement.")
+            emi = float(formula_emi(money(loan_amount), Decimal(str(interest_rate)), tenure_months))
+            processing_fee = float(money(money(loan_amount) * Decimal("0.02")))
+        bank = await db.scalar(select(models.BankAccountDetails).where(
+            models.BankAccountDetails.application_id == application.id,
+            models.BankAccountDetails.user_id == current_user.id))
         agreement_text, total_payable = current_packet(
             f"{current_user.first_name or ''} {current_user.last_name or ''}".strip() or current_user.email,
             application.id, application.loan_purpose or "See sanction letter", security,
-            loan_amount, interest_rate, tenure_months, emi, processing_fee, case,
+            loan_amount, interest_rate, tenure_months, emi, processing_fee, case, bank=bank,
         )
 
-        agreement_text = evidence.bind(agreement_text, await evidence.originals(db, application.id, case))
+        agreement_text += evidence.borrower_section(current_user, application, bank, case)
+        files = await evidence.originals(db, application.id, case)
+        files += await evidence.borrower_files(db, application.id, current_user.id)
+        agreement_text = evidence.bind(agreement_text, files)
         agreement = models.LoanAgreement(
+            id=agreement_id,
             application_id=application.id,
             user_id=current_user.id,
             agreement_version="v4.3",
@@ -107,6 +177,10 @@ async def get_loan_agreement(
             total_payable=round(total_payable, 2),
             agreement_summary=agreement_text.strip()
         )
+        if offer:
+            offer["agreement_sha256"] = offers.agreement_digest(agreement)
+            offers.accepted(application, case, agreement)
+            underwriting.save(db, row, case, current_user.id, "AgreementIssued")
         db.add(agreement)
         await db.flush()  # assigns agreement.id for the lifecycle event
         # KYC_VERIFIED -> AGREEMENT_ISSUED; an agreement created before KYC is verified
@@ -124,7 +198,7 @@ async def get_loan_agreement(
     from app.term_packet import CONSENT
     return {
         "agreement": {
-            "consent_statement": CONSENT if agreement.agreement_version in ("v3.0", "v4.0", "v4.1", "v4.2", "v4.3") else None,
+            "consent_statement": consent_for(agreement) if agreement.agreement_version in ("v3.0", "v4.0", "v4.1", "v4.2", "v4.3") else None,
             "id": str(agreement.id),
             "agreement_version": agreement.agreement_version,
             "loan_amount": agreement.loan_amount,
@@ -253,7 +327,7 @@ async def generate_professional_agreement_pdf(agreement: models.LoanAgreement, b
     pdf.cell(0, 10, 'Standard Declaration', 0, 1, 'L')
     pdf.set_font('Arial', 'I', 9)
     pdf.set_text_color(80, 80, 80)
-    pdf.multi_cell(0, 5, agreement.agreement_summary.replace("₹", "Rs."))
+    pdf.multi_cell(0, 5, agreement.agreement_summary.replace("Ã¢â€šÂ¹", "Rs."))
 
     pdf.ln(10)
 
@@ -316,6 +390,7 @@ def artifact_bytes(agreement, value, magic):
 
 
 async def audited_download(db, agreement, borrower_name, actor, actor_type):
+    await check_access(db, agreement)
     response = await _serve_agreement_pdf(db, agreement, borrower_name)
     await log_audit(db, actor.id, "AGREEMENT_DOWNLOAD", entity_type="loan_agreement",
                     entity_id=agreement.id, actor_type=actor_type,
@@ -474,10 +549,10 @@ async def sign_loan_agreement(
     if agreement.consent_given or (agreement.status or "").upper() == "SIGNED":
         raise HTTPException(status_code=409, detail="Agreement already signed")
 
-    from app.term_packet import CONSENT
+    await check_access(db, agreement, application)
     consent = sign_data.consent_text_acknowledged
     if not consent.strip() or len(consent) > 8192 or (
-        agreement.agreement_version in ("v3.0", "v4.0", "v4.1", "v4.2", "v4.3") and consent != CONSENT
+        agreement.agreement_version in ("v3.0", "v4.0", "v4.1", "v4.2", "v4.3") and consent != consent_for(agreement)
     ):
         raise HTTPException(409, "Review the current agreement and consent statement")
     sig_bytes = await run_in_threadpool(validate_signature_png, sign_data.signature_png)
@@ -559,6 +634,7 @@ async def get_admin_application_agreement(
     if not agreement:
         raise HTTPException(status_code=404, detail="Agreement not found for this application")
 
+    await check_access(db, agreement)
     import base64
     artifact = (
         await db.execute(
@@ -598,3 +674,35 @@ async def get_admin_application_agreement(
                     entity_id=agreement.id, actor_type="admin")
     await db.commit()
     return result
+
+
+@router.get("/kyc/{application_id}/agreement/history")
+async def agreement_history(application_id: UUID, current_user=Depends(auth.get_current_user),
+                            db: AsyncSession = Depends(database.get_db)):
+    """Historical signatures are evidence only. Never return a reusable consent or signature."""
+    loan = await db.scalar(select(models.LoanApplication).where(
+        models.LoanApplication.id == application_id, models.LoanApplication.user_id == current_user.id
+    ).with_for_update())
+    if not loan:
+        raise HTTPException(404, "Application unavailable")
+    rows = (await db.execute(text("""
+        SELECT v.id AS agreement_id, v.signed_at, v.agreement_version,
+               h.offer_version, h.superseded_at, a.pdf_sha256
+        FROM public.loan_agreement_versions v
+        JOIN public.agreement_artifacts a ON a.agreement_id=v.id AND a.application_id=v.application_id
+        LEFT JOIN public.agreement_supersessions h ON h.agreement_id=v.id
+        WHERE v.application_id=:loan AND v.user_id=:owner AND v.status='SIGNED' AND v.consent_given
+        ORDER BY v.signed_at DESC, v.id
+    """), dict(loan=loan.id, owner=current_user.id))).mappings().all()
+    current = {}
+    if underwriting.enabled(loan):
+        _, case = await underwriting.fetch(db, loan)
+        current = case.get("offer") or {}
+    versions = []
+    for row in rows:
+        item = dict(row)
+        item["status"] = "SUPERSEDED" if row["superseded_at"] else "SIGNED"
+        if not row["superseded_at"] and current.get("agreement_id") == str(row["agreement_id"]):
+            item["offer_version"] = current["version"]
+        versions.append(item)
+    return versions

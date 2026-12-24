@@ -1,12 +1,9 @@
 from app import disbursement as payout
 from app import lifecycle
-from app.core.errors import APIException
+from app.services import payments
 from app.core.idempotency import IDEMPOTENCY_KEY_HEADER
 from app.core.idempotency import IDEMPOTENCY_KEY_MAX_LENGTH
 from app.core.idempotency import IDEMPOTENT_REPLAYED_HEADER
-from app.services.audit import log_audit
-from datetime import datetime
-from datetime import timezone
 from fastapi import APIRouter
 from fastapi import Depends
 from fastapi import HTTPException
@@ -14,7 +11,6 @@ from fastapi import Header
 from fastapi import Query
 from fastapi import Response
 from fastapi import status
-from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 from typing import List
@@ -96,9 +92,21 @@ async def get_disbursement_check(
     if application is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Application not found")
     evaluation = await payout.evaluate(db, application)
-    return payout.check_response(evaluation)
+    result = payout.check_response(evaluation)
+    if payments.enabled() and evaluation.can_disburse:
+        attempt = await db.scalar(select(payments.Attempt).where(
+            payments.Attempt.reservation == f"PAYOUT:{application_id}"))
+        if attempt:
+            check = payout.Check("NO_RESERVED_PAYOUT", "No existing payout instruction", False,
+                                 f"Sandbox payout status is {attempt.status}.").as_dict()
+            result["preconditions"].append(check)
+            result["unmet_preconditions"].append(check)
+            result["can_disburse"] = False
+            result["sandbox"] = payments.describe(attempt)
+    return result
 
 
+@router.post("/admin/disbursements/{application_id}/authorize")
 @router.post("/admin/disbursements/{application_id}")
 async def process_disbursement(
     application_id: UUID,
@@ -119,162 +127,27 @@ async def process_disbursement(
     current_admin: models.AdminUser = Depends(auth.require_permission("finance.disburse", fresh=True)),
     db: AsyncSession = Depends(database.get_db)
 ):
-    """
-    Disburse an approved loan to the borrower's verified bank account (bugfix 2.35 to 2.40, 2.43).
-
-    Unless every check of app/disbursement.py passes (the checks of
-    GET /admin/applications/{id}/disbursement-check), answers 409
-    DISBURSEMENT_PRECONDITIONS_UNMET with a readable ``detail`` and
-    ``unmet_preconditions``, and changes nothing. Otherwise, in one transaction:
-    a server-generated UTR; the COMPLETED disbursement (net amount = principal
-    minus the agreement's processing fee, paid to the verified account,
-    processed_by = the admin, transaction_ref = the admin's external
-    reference); the move to DISBURSED; the EMI schedule dated from the
-    disbursement date; the customer notification; the LOAN_DISBURSED audit
-    event. Any failure rolls all of it back. A repeat with the same
-    Idempotency-Key returns the stored disbursement with HTTP 200 (header
-    Idempotent-Replayed: true); the same key with another request answers 409.
-    """
-    # current_admin lives in this session, and a rollback expires it; keep the id.
-    admin_id = current_admin.id
-    if idempotency_key is not None and not idempotency_key.strip():
-        raise HTTPException(422, "Invalid Idempotency-Key")
-    transaction_ref = (transaction_ref or "").strip() or None
-    remarks = (remarks or "").strip() or None
-    fingerprint = (
-        payout.request_fingerprint(application_id, transaction_ref, remarks) if idempotency_key else None
+    """Reserve a sandbox payout. Only a verified event can complete the transfer."""
+    payments.sandbox_only()
+    loan = await db.get(models.LoanApplication, application_id, with_for_update=True,
+                        populate_existing=True)
+    if loan is None:
+        raise HTTPException(404, "Application not found")
+    attempt, replay = await payments.reserve(
+        db, loan, current_admin.id, idempotency_key,
+        reference=(transaction_ref or "").strip() or None,
+        remarks=(remarks or "").strip() or None,
     )
-
-    async def replay():
-        """The stored response for this Idempotency-Key, or None when no disbursement has it."""
-        stored = await payout.find_by_idempotency_key(db, idempotency_key)
-        if stored is None:
-            return None
-        if stored.application_id != application_id or stored.idempotency_fingerprint != fingerprint:
-            raise APIException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=(
-                    "This Idempotency-Key was already used for a different disbursement request. "
-                    "Start a new disbursement attempt."
-                ),
-                error_code="IDEMPOTENCY_KEY_REUSED",
-            )
+    if replay:
         response.headers[IDEMPOTENT_REPLAYED_HEADER] = "true"
-        return await payout.payout_response(db, stored)
-
-    if idempotency_key is not None:
-        replayed = await replay()
-        if replayed is not None:
-            return replayed
-
-    application = await db.get(models.LoanApplication, application_id)
-    if application is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Application not found")
-
-    from app.core.runtime import settings
-    if settings.environment not in ("development", "test"):
-        raise HTTPException(403, "Simulated disbursement is disabled in production")
-
-    # Lock the application row until the transaction ends, so payouts of one application run one at a time.
-    await db.refresh(application, with_for_update=True)
-    if idempotency_key is not None:
-        # A request with the same key may have committed while this one waited for the lock.
-        replayed = await replay()
-        if replayed is not None:
-            return replayed
-
-    evaluation = await payout.evaluate(db, application, lock=True)
-    if not evaluation.can_disburse:
-        raise payout.DisbursementBlocked(evaluation)
-
-    terms = evaluation.terms
-    account = evaluation.bank_account  # the verified bank account: the only payout target
-    processed_at = datetime.now(timezone.utc)
-    disbursed_on = payout.business_date(processed_at)
-    schedule = payout.build_emi_schedule(terms, disbursed_on)
-    utr = await payout.next_utr(db, disbursed_on)
-
-    record = payout.new_disbursement(
-        application, account, terms,
-        admin_id=admin_id, utr=utr, processed_at=processed_at,
-        transaction_ref=transaction_ref, remarks=remarks,
-        idempotency_key=idempotency_key, fingerprint=fingerprint,
-    )
-    db.add(record)
-    try:
-        # uq_disbursements_one_active and uq_disbursements_idempotency_key reject a
-        # second payout of the application or a reused key here.
-        await db.flush()
-    except IntegrityError:
-        await db.rollback()
-        if idempotency_key is not None:
-            replayed = await replay()
-            if replayed is not None:
-                return replayed
-        raise APIException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="This loan already has a disbursement.",
-            error_code="ALREADY_DISBURSED",
-        )
-
-    summary = payout.schedule_summary(schedule)
-    # AGREEMENT_SIGNED -> DISBURSED; the prediction is not changed
-    await lifecycle.transition(
-        db,
-        application,
-        lifecycle.DISBURSED,
-        actor_type="admin",
-        actor_id=admin_id,
-        event_type="DISBURSED",
-        reason=f"Loan disbursed, UTR {utr}",
-        details={
-            "disbursement_id": record.id,
-            "utr": utr,
-            "net_amount": float(terms.net_amount),
-            "first_due_date": summary["first_due_date"],
-        },
-        action="disburse the loan",
-    )
-    db.add_all(payout.schedule_rows(application.id, schedule))
-    db.add(models.Notification(
-        user_id=application.user_id,
-        application_id=application.id,
-        type="LOAN_DISBURSED",
-        trigger="DISBURSEMENT_COMPLETED",
-        message=(
-            f"Your loan has been disbursed: {payout.rupees(terms.net_amount)} was sent to your "
-            f"{account.bank_name} account {account.account_number_masked} (UTR {utr}). Your first EMI "
-            f"of {payout.rupees(schedule[0].emi)} is due on {schedule[0].due_date:%d %b %Y}."
-        ),
-    ))
-    await log_audit(
-        db, admin_id,
-        models.AuditAction.LOAN_DISBURSED,
-        entity_type="disbursement",
-        entity_id=record.id,
-        description=(
-            f"Loan {lifecycle.tracking_ref(application.id)} disbursed: {payout.rupees(terms.net_amount)} "
-            f"to {record.bank_name} account {record.account_number_masked}, UTR {utr}"
-        ),
-        metadata={
-            "application_id": str(application.id),
-            "utr": utr,
-            "payout_mode": payout.PAYOUT_MODE,
-            "principal_amount": float(terms.principal),
-            "processing_fee": float(terms.processing_fee),
-            "net_amount": float(terms.net_amount),
-            "interest_rate": float(terms.annual_rate),
-            "tenure_months": terms.tenure_months,
-            "bank_account_id": str(account.id),
-            "bank_name": record.bank_name,
-            "account_number_masked": record.account_number_masked,
-            "ifsc_code": record.ifsc_code,
-            "emi_schedule": summary,
-        },
-        actor_type="admin",
-    )
-    await db.flush()
-    body = await payout.payout_response(db, record)
+    body = payments.describe(attempt)
+    if attempt.status == "SUCCESS":
+        record = await payout.find_by_idempotency_key(db, idempotency_key)
+        if record:
+            body.update(await payout.payout_response(db, record))
+    elif attempt.status == "PENDING":
+        response.status_code = 202
+        body["message"] = "Awaiting signed sandbox payout confirmation"
     await db.commit()
     return body
 
@@ -419,4 +292,9 @@ async def reconcile_application(
     db: AsyncSession = Depends(database.get_db),
 ):
     from app.services.repayment_settlement import reconcile
-    return await reconcile(db, application_id)
+    result = await reconcile(db, application_id)
+    if payments.enabled():
+        result["sandbox"] = await payments.reconcile(db, application_id)
+        issues = {issue for item in result["sandbox"] for issue in item["issues"]}
+        result["issues"] = sorted(set(result["issues"]) | issues)
+    return result

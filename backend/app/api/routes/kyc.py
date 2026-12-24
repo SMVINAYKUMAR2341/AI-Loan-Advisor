@@ -1,6 +1,8 @@
 import re
+from app.kyc.bank_review import bank_state, bank_verified
 
 from app.kyc.content import validate_content
+from app.services import review_scope
 from app.utils.storage import borrower_upload_key
 from app.kyc.eligibility import verify_kyc_eligibility
 from app import lifecycle
@@ -35,6 +37,16 @@ from app import schemas
 
 
 router = APIRouter()
+
+
+async def _prepare_customer_change(db, application):
+    from app.services.underwriting import check_editable
+    await check_editable(db, application)
+    if review_scope.collecting(application):
+        await db.refresh(application, attribute_names=["features_json"])
+        review_scope.reopen(application)
+    elif lifecycle.decision_for(application.lifecycle_status) != lifecycle.APPROVED:
+        raise HTTPException(409, "Application no longer accepts changes")
 
 
 async def _approved_upload(db, app_uuid, user_id, *, lock=False):
@@ -238,7 +250,11 @@ async def verify_document(
         raise HTTPException(status_code=404, detail="Document not found")
 
     from app.services.underwriting import check_editable
-    await check_editable(db, await db.get(models.LoanApplication,document.application_id))
+    loan = await db.get(models.LoanApplication, document.application_id, with_for_update=True)
+    review_scope.require_submitted(loan)
+    await check_editable(db, loan)
+    if verification.status == "REJECTED":
+        review_scope.reopen(loan)
     document.verification_status = verification.status
     document.verification_notes = verification.notes
     document.verified_by = current_admin.id  # references admin_users.id
@@ -271,6 +287,52 @@ async def verify_document(
     return schemas.KYCDocumentResponse.model_validate(document)
 
 
+def _accepts_submission(loan, case):
+    # Existing loans can enter KYC before the customer submits their documents.
+    return review_scope.collecting(loan) or (
+        bool(case) and not case.get("final") and
+        loan.lifecycle_status in (lifecycle.APPROVED, lifecycle.KYC_PENDING,
+                                  lifecycle.KYC_SUBMITTED, lifecycle.KYC_VERIFIED)
+    )
+
+
+@router.post("/kyc/{application_id}/submit-review")
+async def submit_review(application_id: UUID, current_user=Depends(auth.get_current_user),
+                        db: AsyncSession = Depends(database.get_db)):
+    from app.services import underwriting
+    loan = await db.scalar(select(models.LoanApplication).where(
+        models.LoanApplication.id == application_id,
+        models.LoanApplication.user_id == current_user.id
+    ).with_for_update())
+    if not loan:
+        raise HTTPException(404, "Application unavailable")
+    if review_scope.submitted(loan):
+        return {"submitted": True}
+    if not underwriting.enabled(loan):
+        raise HTTPException(409, "Application unavailable for submission")
+    _, case = await underwriting.fetch(db, loan)
+    if not _accepts_submission(loan, case):
+        raise HTTPException(409, "Application is no longer collecting documents")
+    missing = review_scope.missing_materials(case)
+    evidence = await lifecycle.load_kyc_evidence(db, loan.id)
+    if not evidence.required_current:
+        missing.append("Required KYC documents")
+    bank = await db.scalar(select(models.BankAccountDetails).where(
+        models.BankAccountDetails.application_id == loan.id))
+    state = await bank_state(db, bank)
+    if state.get("verification_status") not in ("PRELIMINARY", "VERIFIED") or not state.get("proof_document_id"):
+        missing.append("Bank details and cancelled cheque or bank statement")
+    if missing:
+        raise HTTPException(409, "Complete before submitting: " + ", ".join(missing))
+    loan.features_json = {**loan.features_json, "review_submitted": True}
+    await log_audit(db, current_user.id, "SUBMITTED_FOR_REVIEW", "loan_application", loan.id,
+                    "Customer submitted completed application for review", actor_type="customer")
+    from app.services.hybrid import evaluate
+    await evaluate(db, loan)
+    await db.commit()
+    return {"submitted": True}
+
+
 @router.get("/kyc/{application_id}/status")
 async def get_kyc_status(
     application_id: str,
@@ -279,10 +341,10 @@ async def get_kyc_status(
 ):
     """
     Get KYC eligibility and progress status.
-    Returns 403 unless the loan is approved or disbursed.
+    Managed applications may collect documents before officer review.
     """
     application, prediction, kyc_tracking = await verify_kyc_eligibility(
-        application_id, current_user.id, db, allow_disbursed=True
+        application_id, current_user.id, db, allow_collection=True, allow_disbursed=True
     )
 
     # Get document count
@@ -298,19 +360,38 @@ async def get_kyc_status(
     from app.kyc.ocr import mask_fields, load_ocr_map
     ocr_map = await load_ocr_map(db, [d.id for d in documents])
     from app.kyc.status import recompute_kyc_status
+    case = None
     rollup = await recompute_kyc_status(db, application.id, kyc_tracking)
     from app.services import underwriting
     if underwriting.enabled(application):
         _, case = await underwriting.fetch(db, application)
         if underwriting.outstanding(application, case):
             kyc_tracking.can_proceed_to_disbursement = False
+    review_sent_at = None
+    if review_scope.submitted(application):
+        event = models.AuditEvent
+        review_sent_at = await db.scalar(select(event.occurred_at).where(
+            event.entity_id == application.id, event.actor_id == current_user.id,
+            event.actor_type == "customer", event.action == "SUBMITTED_FOR_REVIEW"
+        ).order_by(event.occurred_at.desc()).limit(1))
     await db.commit()
 
     return {
+        "review_sent_at": review_sent_at,
         "application_id": str(application.id),
         "loan_status": lifecycle.decision_for(application.lifecycle_status),
         "lifecycle_status": application.lifecycle_status,
         "kyc_eligible": True,
+        "profile_name": current_user.full_name,
+        "collecting": _accepts_submission(application, case),
+        "review_submitted": review_scope.submitted(application),
+        "review_missing": review_scope.missing_materials(case) if _accepts_submission(application, case) else [],
+        # Match the issuance gate in underwriting.ready().
+        "offer_required": bool(case and case.get("final") and application.lifecycle_status == lifecycle.KYC_VERIFIED),
+        "signing_blockers": underwriting.disclosure_pending(case) if case and case.get("final") else [],
+        "offer_version": ((case or {}).get("offer") or {}).get("version"),
+        "offer_accepted": ((case or {}).get("offer") or {}).get("status") == "accepted",
+        "awaiting_sanction": underwriting.enabled(application) and not case.get("final"),
         "step_1_documents": kyc_tracking.step_1_documents,
         "step_1_docs_required": len(rollup["required_document_types"]),
         "required_document_types": rollup["required_document_types"],
@@ -368,7 +449,7 @@ async def get_user_verified_documents(
     doc_by_type = {}
     for doc in all_documents:
         # Skip bank statements - they must be fresh
-        if "BANK_STATEMENT" in doc.document_type:
+        if doc.document_type.endswith(("BANK_STATEMENT", "CANCELLED_CHEQUE")):
             continue
 
         if doc.document_type not in doc_by_type or doc.uploaded_at > doc_by_type[doc.document_type].uploaded_at:
@@ -416,11 +497,10 @@ async def link_previous_document(
     """
     # Verify application eligibility
     application, prediction, kyc_tracking = await verify_kyc_eligibility(
-        application_id, current_user.id, db
+        application_id, current_user.id, db, allow_collection=True
     )
 
-    from app.services.underwriting import check_editable
-    await check_editable(db, application)
+    await _prepare_customer_change(db, application)
     # Get source document
     try:
         source_doc_uuid = UUID(source_document_id)
@@ -439,7 +519,7 @@ async def link_previous_document(
         raise HTTPException(status_code=404, detail="Source document not found or not verified")
 
     # Prevent linking bank statements
-    if "BANK_STATEMENT" in source_doc.document_type:
+    if source_doc.document_type.endswith(("BANK_STATEMENT", "CANCELLED_CHEQUE")):
         raise HTTPException(
             status_code=400,
             detail="Bank statements cannot be reused. Please upload a fresh bank statement."
@@ -548,6 +628,7 @@ async def upload_kyc_document(
     application_id: str,
     document_type: str = Form(...),  # ID_PROOF or ADDRESS_PROOF
     document_category: str = Form(...),  # PAN, PASSPORT, AADHAAR, etc
+    replace_id: UUID | None = Form(None),
     file: UploadFile = File(...),
     current_user: models.User = Depends(auth.get_current_user),
     db: AsyncSession = Depends(database.get_db)
@@ -559,17 +640,18 @@ async def upload_kyc_document(
     """
     user_id = current_user.id
     application, prediction, kyc_tracking = await verify_kyc_eligibility(
-        application_id, user_id, db
+        application_id, user_id, db, allow_collection=True
     )
 
     from app.services.underwriting import check_editable
     await check_editable(db, application)
     # Validate document type
-    valid_types = ["ID_PROOF", "ADDRESS_PROOF"]
+    valid_types = ["ID_PROOF", "ADDRESS_PROOF", "BANK_PROOF"]
     if document_type not in valid_types:
         raise HTTPException(status_code=400, detail=f"Document type must be one of: {valid_types}")
 
     valid_categories = {
+        "BANK_PROOF": ["CANCELLED_CHEQUE"],
         "ID_PROOF": ["PAN", "PASSPORT", "DRIVING_LICENSE", "VOTER_ID"],
         "ADDRESS_PROOF": ["AADHAAR", "UTILITY_BILL", "BANK_STATEMENT", "RENTAL_AGREEMENT"]
     }
@@ -580,19 +662,22 @@ async def upload_kyc_document(
             detail=f"Invalid category for {document_type}. Valid: {valid_categories[document_type]}"
         )
 
-    # Check if document already uploaded
     doc_type_full = f"{document_type}_{document_category}"
-    existing_query = select(models.KYCDocument).where(
-        models.KYCDocument.application_id == application.id,
-        models.KYCDocument.document_type == doc_type_full
-    )
-    result = await db.execute(existing_query)
-    existing_doc = result.scalars().first()
-
-    if existing_doc:
-        raise HTTPException(status_code=400, detail=f"{document_category} already uploaded")
-
     loan_id = application.id
+    async def current_document():
+        types = (doc_type_full, document_category) if document_type == "BANK_PROOF" else (doc_type_full,)
+        current = await db.scalar(select(models.KYCDocument).where(
+            models.KYCDocument.application_id == loan_id,
+            models.KYCDocument.user_id == user_id,
+            models.KYCDocument.document_type.in_(types)
+        ).order_by(models.KYCDocument.uploaded_at.desc(), models.KYCDocument.id.desc()))
+        if replace_id is not None and (current is None or current.id != replace_id):
+            raise HTTPException(409, "This document changed. Refresh and select the current file.")
+        if current and replace_id is None:
+            raise HTTPException(409, "This document is already saved. Refresh and choose Replace file.")
+        return current
+
+    await current_document()
     await db.rollback()
     # Validate file
     if not file:
@@ -618,20 +703,19 @@ async def upload_kyc_document(
     await db.execute(select(models.LoanApplication.id).where(
         models.LoanApplication.id == loan_id).with_for_update())
     application, prediction, kyc_tracking = await verify_kyc_eligibility(
-        application_id, user_id, db
+        application_id, user_id, db, allow_collection=True
     )
 
-    await check_editable(db, application)
-    # Check if document already uploaded
-    existing_query = select(models.KYCDocument).where(
-        models.KYCDocument.application_id == application.id,
-        models.KYCDocument.document_type == doc_type_full
-    )
-    result = await db.execute(existing_query)
-    existing_doc = result.scalars().first()
-
+    await _prepare_customer_change(db, application)
+    existing_doc = await current_document()
     if existing_doc:
-        raise HTTPException(status_code=400, detail=f"{document_category} already uploaded")
+        from sqlalchemy import delete
+        await log_audit(db, user_id, models.AuditAction.DOCUMENT_DELETED,
+                        entity_type="kyc_document", entity_id=existing_doc.id,
+                        description="Replaced KYC document", actor_type="customer")
+        await db.execute(delete(models.OCRResult).where(models.OCRResult.document_id == existing_doc.id))
+        await db.delete(existing_doc)
+        await db.flush()
 
     # Create document record
     doc = models.KYCDocument(
@@ -662,7 +746,8 @@ async def upload_kyc_document(
         entity_type="kyc_document",
         entity_id=doc.id,
         description=f"Uploaded {document_category} document for KYC",
-        metadata={"file_size": file_size, "file_type": file.content_type},
+        metadata={"file_size": file_size, "file_type": file.content_type,
+                  "replaced_document_id": str(replace_id) if replace_id else None},
         actor_type="customer",
     )
     # APPROVED -> KYC_PENDING on the first upload; KYC_SUBMITTED once every required type is uploaded
@@ -711,11 +796,10 @@ async def delete_kyc_document(
 
     # Verify application ownership
     application, prediction, kyc_tracking = await verify_kyc_eligibility(
-        application_id, current_user.id, db
+        application_id, current_user.id, db, allow_collection=True
     )
 
-    from app.services.underwriting import check_editable
-    await check_editable(db, application)
+    await _prepare_customer_change(db, application)
     # Find document
     doc_query = select(models.KYCDocument).where(
         models.KYCDocument.id == document_id,
@@ -778,18 +862,22 @@ async def submit_bank_details(
 ):
     """
     Submit bank account details (Step 2).
-    Account number is encrypted with MultiFernet, masked, and verified deterministically.
+    Account number is encrypted with MultiFernet, masked, and checked before officer review.
     """
     import re
     from app.core import crypto
     from app.kyc.bank import verify_bank_deterministic
 
     application, prediction, kyc_tracking = await verify_kyc_eligibility(
-        application_id, current_user.id, db
+        application_id, current_user.id, db, allow_collection=True
     )
 
-    from app.services.underwriting import check_editable
-    await check_editable(db, application)
+    await lifecycle.lock_status(db, application)
+    await _prepare_customer_change(db, application)
+    if review_scope.collecting(application):
+        evidence = await lifecycle.load_kyc_evidence(db, application.id)
+        if not evidence.required_current:
+            raise HTTPException(409, "Upload the required KYC documents before submitting bank details")
     if bank_data.account_number != bank_data.confirm_account_number:
         raise HTTPException(status_code=400, detail="Account numbers do not match")
 
@@ -805,7 +893,7 @@ async def submit_bank_details(
         models.BankAccountDetails.application_id == application.id
     )
     existing = (await db.execute(existing_query)).scalars().first()
-    if existing and not existing.requires_reentry and existing.is_verified:
+    if await bank_verified(db, existing):
         raise HTTPException(status_code=400, detail="Bank details already submitted and verified for this application")
 
     encrypted = crypto.encrypt_text(acct_clean)
@@ -817,7 +905,8 @@ async def submit_bank_details(
         account_holder_name=bank_data.account_holder_name,
         profile_name=current_user.full_name or "",
     )
-    now_utc = datetime.now(timezone.utc)
+    if not verification["preliminary_passed"]:
+        raise HTTPException(422, verification["reason"])
 
     if existing:
         existing.account_holder_name = bank_data.account_holder_name
@@ -826,11 +915,11 @@ async def submit_bank_details(
         existing.account_number_masked = masked
         existing.ifsc_code = ifsc_upper
         existing.account_type = bank_data.account_type
-        existing.is_verified = bool(verification["account_verified"])
-        existing.verification_method = "DETERMINISTIC"
+        existing.is_verified = False
+        existing.verification_method = "PRELIMINARY"
         existing.verification_ref = verification["verification_id"]
         existing.requires_reentry = False
-        existing.verified_at = now_utc if verification["account_verified"] else None
+        existing.verified_at = None
         bank_details = existing
     else:
         bank_details = models.BankAccountDetails(
@@ -842,11 +931,11 @@ async def submit_bank_details(
             account_number_masked=masked,
             ifsc_code=ifsc_upper,
             account_type=bank_data.account_type,
-            is_verified=bool(verification["account_verified"]),
-            verification_method="DETERMINISTIC",
+            is_verified=False,
+            verification_method="PRELIMINARY",
             verification_ref=verification["verification_id"],
             requires_reentry=False,
-            verified_at=now_utc if verification["account_verified"] else None,
+            verified_at=None,
         )
         db.add(bank_details)
     await db.flush()
@@ -858,7 +947,7 @@ async def submit_bank_details(
         models.AuditAction.PROFILE_UPDATED,
         entity_type="bank_account",
         entity_id=bank_details.id,
-        description="Bank details submitted and verified" if bank_details.is_verified else "Bank details submitted (verification failed)",
+        description="Bank details submitted and verified" if bank_details.is_verified else "Bank details submitted for officer verification",
         metadata={"is_verified": bank_details.is_verified, "verification_ref": bank_details.verification_ref},
         request=request,
         actor_type="customer",
@@ -879,10 +968,9 @@ async def submit_bank_details(
         "account_masked": masked,
         "bank_name": bank_data.bank_name,
         "ifsc_code": ifsc_upper,
-        "is_verified": bool(bank_details.is_verified),
+        **await bank_state(db, bank_details),
         "verification_ref": bank_details.verification_ref,
         "verification_reason": verification["reason"],
-        "requires_reentry": False,
     }
 
 
@@ -893,10 +981,9 @@ async def get_bank_details(
     db: AsyncSession = Depends(database.get_db)
 ):
     """Get bank details (masked) for an application."""
-    from app.core import crypto
 
     application, prediction, kyc_tracking = await verify_kyc_eligibility(
-        application_id, current_user.id, db, allow_disbursed=True
+        application_id, current_user.id, db, allow_collection=True, allow_disbursed=True
     )
 
     bank_query = select(models.BankAccountDetails).where(
@@ -907,22 +994,27 @@ async def get_bank_details(
     if not bank_details:
         return {"bank_details": None}
 
-    needs_reentry = bool(
-        getattr(bank_details, "requires_reentry", False)
-        or not crypto.is_encrypted_token(bank_details.account_number_encrypted)
-    )
-
+    reason = None
+    if bank_details.verification_method == "DOCUMENT_REJECTED":
+        event = models.AuditEvent
+        payload = await db.scalar(select(event.payload).where(
+            event.entity_id == bank_details.id, event.action == "BANK_REJECTED",
+            event.actor_type == "admin",
+        ).order_by(event.seq.desc()).limit(1))
+        metadata = (payload or {}).get("metadata", {})
+        if metadata.get("reference") == bank_details.verification_ref:
+            reason = metadata.get("reason")
     return {
         "bank_details": {
+            "verification_reason": reason,
             "id": str(bank_details.id),
             "account_holder_name": bank_details.account_holder_name,
             "bank_name": bank_details.bank_name,
             "account_number_masked": bank_details.account_number_masked,
             "ifsc_code": bank_details.ifsc_code,
             "account_type": bank_details.account_type,
-            "is_verified": bool(bank_details.is_verified and not needs_reentry),
+            **await bank_state(db, bank_details),
             "verification_ref": getattr(bank_details, "verification_ref", None),
-            "requires_reentry": needs_reentry,
             "created_at": bank_details.created_at.isoformat() if bank_details.created_at else None,
         }
     }
@@ -1173,7 +1265,7 @@ async def verify_bank(
     current_user: models.User = Depends(auth.get_current_user),
     db: AsyncSession = Depends(database.get_db)
 ):
-    """Deterministic Bank Account Verification."""
+    """Read-only preliminary checks."""
     from uuid import UUID as PyUUID
     from app.core import crypto
     from app.kyc.bank import verify_bank_deterministic
@@ -1199,47 +1291,6 @@ async def verify_bank(
         profile_name=current_user.full_name or "",
     )
 
-    if verification_result.get("account_verified"):
-        acct_clean = account_number.strip()
-        ifsc_upper = ifsc_code.strip().upper()
-        encrypted = crypto.encrypt_text(acct_clean)
-        masked = crypto.mask_account_number(acct_clean)
-        now_utc = datetime.now(timezone.utc)
-
-        bank_query = select(models.BankAccountDetails).where(
-            models.BankAccountDetails.application_id == app_uuid
-        )
-        bank_details = (await db.execute(bank_query)).scalars().first()
-        if bank_details:
-            bank_details.account_holder_name = account_holder_name
-            bank_details.bank_name = verification_result.get("bank_name") or bank_details.bank_name
-            bank_details.account_number_encrypted = encrypted
-            bank_details.account_number_masked = masked
-            bank_details.ifsc_code = ifsc_upper
-            bank_details.is_verified = True
-            bank_details.verification_method = "DETERMINISTIC"
-            bank_details.verification_ref = verification_result.get("verification_id")
-            bank_details.requires_reentry = False
-            bank_details.verified_at = now_utc
-        else:
-            bank_details = models.BankAccountDetails(
-                application_id=app_uuid,
-                user_id=current_user.id,
-                account_number_encrypted=encrypted,
-                account_number_masked=masked,
-                ifsc_code=ifsc_upper,
-                bank_name=verification_result.get("bank_name") or "Bank",
-                account_holder_name=account_holder_name,
-                account_type="SAVINGS",
-                is_verified=True,
-                verification_method="DETERMINISTIC",
-                verification_ref=verification_result.get("verification_id"),
-                requires_reentry=False,
-                verified_at=now_utc,
-            )
-            db.add(bank_details)
-        await db.commit()
-
     return verification_result
 
 
@@ -1257,6 +1308,7 @@ async def get_all_documents(
         select(models.KYCDocument, models.User, models.LoanApplication)
         .join(models.User, models.KYCDocument.user_id == models.User.id)
         .join(models.LoanApplication, models.KYCDocument.application_id == models.LoanApplication.id)
+        .where(review_scope.in_queue())
         .order_by(models.KYCDocument.uploaded_at.desc())
     )
 
@@ -1318,8 +1370,11 @@ async def verify_document_admin(
         raise HTTPException(status_code=404, detail="Document not found")
 
     from app.services.underwriting import check_editable
-    await check_editable(db, await db.get(models.LoanApplication,document.application_id))
-    # Update document status
+    loan = await db.get(models.LoanApplication, document.application_id, with_for_update=True)
+    review_scope.require_submitted(loan)
+    await check_editable(db, loan)
+    if status.upper() == "REJECTED":
+        review_scope.reopen(loan)
     document.verification_status = status.upper()
     document.verification_notes = notes
     document.verified_by = admin.id
@@ -1349,6 +1404,9 @@ async def verify_document_admin(
         trigger=f"document_{status.lower()}", details={"document_id": document.id},
     )
 
+    if status.upper() == "VERIFIED":
+        from app.services.hybrid import evaluate
+        await evaluate(db, application)
     await db.commit()
     await db.refresh(document)
 
@@ -1387,6 +1445,7 @@ async def view_document_admin(
     if not document:
         raise HTTPException(status_code=404, detail="Document not found")
 
+    review_scope.require_submitted(await db.get(models.LoanApplication, document.application_id))
     if not document.file_path or document.file_path.startswith(("http://", "https://")):
         raise HTTPException(404, "Document unavailable")
     data = await _owned_content(document.file_path, document.user_id)

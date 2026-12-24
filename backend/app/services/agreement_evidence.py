@@ -10,8 +10,11 @@ from app.core.crypto import open_document
 from app.services.underwriting import Case, Evidence, read, require, verified
 
 
-def evidence_plan(case, extended):
+def evidence_plan(case, extended, *, historical=False):
     """Only current, reviewed groups. Never export superseded files or internal records."""
+    if extended and not historical:
+        from app.services.underwriting import require_disclosures
+        require_disclosures(case)
     slots = case["files"]
     documents = []
     marks = []
@@ -55,7 +58,8 @@ def evidence_plan(case, extended):
     if extended:
         for key,person in sorted(case["roles"].items()):
             require(key in roles and verified(case,key) and person.get("accepted") and
-                    person.get("signed") and person.get("share_agreement") and person.get("signature_png"),
+                    person.get("signed") and person.get("share_agreement") is True and person.get("signature_png")
+                    and not person.get("declined") and not person.get("sharing_declined"),
                     "Each participant must independently sign and consent to sharing before agreement issue.")
             check_group(key)
             label = roles[key]
@@ -70,10 +74,10 @@ def evidence_plan(case, extended):
     return documents, marks
 
 
-async def originals(db, application_id, case, extended=True):
+async def originals(db, application_id, case, extended=True, *, historical=False):
     if case is None:
         return []
-    documents, marks = evidence_plan(case, extended)
+    documents, marks = evidence_plan(case, extended, historical=historical)
     rows = await db.scalars(select(Evidence).where(
         Evidence.application_id == application_id, Evidence.id.in_([ref for ref,_,_ in documents])))
     by_id = {row.id: row for row in rows}
@@ -118,12 +122,74 @@ def bind(text, files):
     return "\f".join(pages) + "\f" + manifest(files)
 
 
+def borrower_section(user, loan, bank, case):
+    def clean(val):
+        return " ".join(str(val).split()) if val is not None else ""
+    address = ", ".join(filter(None, [user.address_line1, user.address_line2, user.city,
+                                      user.state, user.pincode]))
+    fields = [
+        ("Customer ID", user.customer_id), ("Full name", user.full_name),
+        ("Date of birth", user.date_of_birth), ("Gender", user.gender),
+        ("Mobile", user.mobile_number), ("Email", user.email), ("Address", address),
+        ("PAN ending", user.pan_number[-4:] if user.pan_number else None),
+        ("Aadhaar ending", user.aadhaar_last4),
+    ]
+    if bank:
+        fields.extend([("Account holder", bank.account_holder_name), ("Bank", bank.bank_name),
+                       ("Account", bank.account_number_masked), ("IFSC", bank.ifsc_code),
+                       ("Account type", bank.account_type)])
+    def section(title, pairs):
+        body = "\n".join(f"{clean(k)}: {clean(v)}" for k,v in pairs if clean(v))
+        return "\f" + title + "\n\n" + body + "\n\nCheck these details before signing."
+    details = [("Loan purpose", loan.loan_purpose)]
+    for key in ("age", "employment_status", "education_level", "experience", "job_tenure",
+                "marital_status", "number_of_dependents", "home_ownership_status", "monthly_income",
+                "monthly_debt_payments", "cibil_score", "previous_loan_defaults"):
+        details.append((key.replace("_"," ").capitalize(), (loan.features_json or {}).get(key, getattr(loan,key,None))))
+    details.extend((case or {}).get("details", {}).items())
+    return section("Borrower profile", fields) + section("Application details", details)
+
+
+async def borrower_files(db, ident, owner, *, draft=False):
+    from app.services.upload_documents import read_kyc
+    from app.utils.storage import borrower_upload_key
+    docs = await db.scalars(select(models.KYCDocument).where(
+        models.KYCDocument.application_id == ident, models.KYCDocument.user_id == owner
+    ).order_by(models.KYCDocument.uploaded_at.desc(), models.KYCDocument.id.desc()))
+    files, seen = [], set()
+    for doc in docs:
+        kind = doc.document_type.upper()
+        if kind in seen or "AADHAAR" in kind:
+            continue
+        seen.add(kind)
+        if doc.verification_status != "VERIFIED" and not (draft and doc.verification_status == "PENDING"):
+            continue
+        path = borrower_upload_key(doc.file_path, owner)
+        if not path:
+            continue
+        raw = await read_kyc(path)
+        for magic, ext, mime in [(b"%PDF-", "pdf", "application/pdf"), (b"\xff\xd8\xff","jpg","image/jpeg"),
+                                  (b"\x89PNG\r\n\x1a\n","png","image/png")]:
+            if raw.startswith(magic):
+                files.append((f"KYC-{kind}.{ext}", kind.replace("_"," "), mime, raw))
+                break
+        else:
+            require(False, "Unsupported identity document")
+    return files
+
+
 async def frozen_files(db, agreement):
     if agreement.agreement_version not in ("v4.0", "v4.1", "v4.2", "v4.3"):
         return []
     row = await db.get(Case, agreement.application_id)
-    files = await originals(db, agreement.application_id, read(row) if row else None, agreement.agreement_version == "v4.3")
+    case = read(row) if row else None
+    historical = bool(case and "issued_participants" not in case and not case.get("disclosure_required")
+                      and agreement.consent_given and agreement.status == "SIGNED")
+    files = await originals(db, agreement.application_id, case, agreement.agreement_version == "v4.3",
+                            historical=historical)
     summary = agreement.agreement_summary
+    if "\fBorrower profile\n\n" in summary:
+        files += await borrower_files(db, agreement.application_id, agreement.user_id)
     prefix = "\fVerified attachments "
     require((not files and prefix not in summary) or
             (files and summary.partition(prefix)[2] == manifest(files).removeprefix("Verified attachments ")),

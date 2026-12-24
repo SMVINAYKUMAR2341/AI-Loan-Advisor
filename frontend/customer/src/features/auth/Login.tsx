@@ -255,6 +255,7 @@ export default function Login() {
                                 <ArrowRight className="ml-2 h-5 w-5 transform group-hover:translate-x-1 transition-transform" />
                             )}
                         </button>
+                        <Link to="/forgot-password" className="block text-center text-sm text-blue-400 hover:text-blue-300">Forgot password?</Link>
                     </form>
 
                     {/* Footer Links */}

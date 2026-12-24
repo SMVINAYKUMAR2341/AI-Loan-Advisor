@@ -1,11 +1,14 @@
+import { OfferPanel } from "../../../../shared/OfferPanel";
+import Mandates from "../loans/Mandates";
+import Prepayment from '../loans/Prepayment';
+import { UsersRound, Building2, ChartColumn, Files } from "lucide-react";
 import { ReportActions, hasIndependentSigning } from "../../../../shared/ReportActions";
 import { guardAction } from "../../../../shared/actionGate";
 import { useRef as useActionRef } from "react";
-import { EMPTY_PAYMENT_DATA } from '@/features/repayments/paymentForm';
 import { useState, useEffect, useRef } from "react";
 import type { ComponentType, InputHTMLAttributes, ReactNode } from "react";
 import { JointReview } from '@/features/loans/JointReview';
-import { Invitations, ParticipationChoice, PurposeFields, SecurityCase } from '@/features/loans/Underwriting';
+import { Invitations, ParticipationChoice, PurposeFields, SecurityCase, evidenceSections, type EvidenceSection } from '@/features/loans/Underwriting';
 import { LoanCentre } from '@/features/loans/LoanCentre';
 import { emptyIntake, type Intake } from '../../../../shared/underwriting';
 import { API_BASE_URL, logout as endCustomerSession } from "@/services/api";
@@ -26,7 +29,7 @@ import {
     Home, Wallet, FileText, TrendingUp, CreditCard, FolderOpen, Shield, History,
     HelpCircle, LogOut, Menu, X, ChevronRight, AlertCircle, Calendar, IndianRupee,
     CheckCircle, Clock, ArrowUpRight, Sparkles, User, Bell, Download, Plus,
-    ShieldCheck, Landmark, PenTool, Lock, RefreshCw, Loader, Loader2, Trash2, Upload
+    ShieldCheck, Landmark, PenTool, Lock, Loader, Loader2, Trash2, Upload
 } from "lucide-react";
 
 import { ApplicationAnalysis } from "@/features/loans/ApplicationAnalysis";
@@ -59,13 +62,26 @@ interface LoanAdvisorResult {
 interface LoanApplicationItem {
     id: string; loan_amount: number; loan_purpose: string; decision: string; status: string;
     interest_rate?: number; created_at: string;
-    underwriting?: boolean; joint_requested?: boolean; tracking_id?: string; kyc_status?: string; emi?: number; tenure?: number; lifecycle_status?: string | null;
+    can_delete?: boolean; review_submitted?: boolean; underwriting?: boolean; joint_requested?: boolean; tracking_id?: string; kyc_status?: string; emi?: number; tenure?: number; lifecycle_status?: string | null;
 }
+type LoanTab = "Prediction" | EvidenceSection | "KYC & bank" | "Records";
+const loanTabs = [
+    ["Prediction", ChartColumn], [evidenceSections[0], Files], [evidenceSections[1], UsersRound],
+    [evidenceSections[2], Building2], ["KYC & bank", Shield],
+] as const;
+const collecting = (app: LoanApplicationItem) => !!app.underwriting &&
+    ["PENDING_REVIEW", "DOCUMENTS_REQUIRED"].includes(app.lifecycle_status || app.decision);
+const canVerify = (app: LoanApplicationItem) => collecting(app) || app.decision === "APPROVED";
+const customerStage = (app: LoanApplicationItem) => collecting(app)
+    ? app.review_submitted ? "Sent for review" : app.lifecycle_status === "DOCUMENTS_REQUIRED" ? "Update documents" : "Finish application"
+    : statusLabel(app.lifecycle_status || app.decision);
 interface DisbursementItem {
     id: string; application_id: string; amount: number; transaction_ref: string;
     status: string; loan_purpose: string; processed_at: string;
 }
 interface RepaymentItem {
+    simulation_enabled?: boolean;
+    sandbox_servicing?: boolean;
     id: string; application_id: string; emi_number: number; due_date: string; emi_amount: number;
     payment_status: string; payment_date?: string; payment_amount?: number; payment_reference?: string;
 }
@@ -74,6 +90,8 @@ interface KYCDocumentItem {
     application_id?: string;
 }
 interface KYCStatus {
+    collecting: boolean; review_submitted: boolean; review_sent_at?: string | null; review_missing: string[]; awaiting_sanction: boolean; signing_blockers?: string[]; offer_version?: number | null; offer_required?: boolean; offer_accepted?: boolean;
+    profile_name?: string;
     application_id: string; loan_status: string; kyc_eligible: boolean;
     step_1_documents: string; step_1_docs_required: number; step_1_docs_uploaded: number; step_1_docs_verified: number;
     step_2_bank_details: string; step_3_agreement: string; overall_status: string;
@@ -311,23 +329,50 @@ export default function Dashboard() {
     const [loanFormData, setLoanFormData] = useState(INITIAL_LOAN_FORM);
     const [intake,setIntake] = useState(emptyIntake);
     const [draftStatus,setDraftStatus] = useState("");
+    const [hasSavedDraft, setHasSavedDraft] = useState(false);
     const handleDraft = async (save:boolean) => {
         try {
             const response=await authFetch("/loan-draft",save?{method:"PUT",body:JSON.stringify({form:loanFormData,intake})}:{cache:"no-store"});
             if(!response.ok) throw Error("Could not access the draft.");
-            if(save) return setDraftStatus("Draft saved to your account.");
+            if(save) { setHasSavedDraft(true); return setDraftStatus("Draft saved to your account."); }
             const data=await response.json();
-            if(!data) return setDraftStatus("No saved draft.");
+            if(!data) { setHasSavedDraft(false); return setDraftStatus("No saved draft."); }
+            setHasSavedDraft(true);
             setLoanFormData({...INITIAL_LOAN_FORM,...data.form});
             changeIntake({...emptyIntake,...data.intake});
             setDraftStatus("Saved draft restored. Review before submitting.");
         } catch(e){setDraftStatus((e as Error).message)}
+    };
+    const [discardingDraft, setDiscardingDraft] = useState(false);
+    const discardDraft = async () => {
+        if (discardingDraft || !confirm("Discard the saved draft? Submitted applications and the current form will stay unchanged.")) return;
+        setDiscardingDraft(true);
+        try {
+            const response = await authFetch("/loan-draft", {method: "DELETE"});
+            if (!response.ok) throw Error();
+            setHasSavedDraft(false);
+            setDraftStatus("Saved draft discarded.");
+        } catch {
+            alert("Could not discard the draft. Please try again.");
+        } finally {
+            setDiscardingDraft(false);
+        }
+    };
+    const resumeDraftFromLoans = async () => {
+        setAdvisorResult(null);
+        setEditingFrom(null);
+        setSelectedApplicationId(null);
+        setActiveSection("apply");
+        await handleDraft(false);
     };
     const changeIntake = (v:Intake) => {
         setIntake(v);
         setReviewed(false);
         loanSubmitKey.current=null;
     };
+    const [assessmentPage, setAssessmentPage] = useState<LoanTab>("Prediction");
+    const [editingFrom, setEditingFrom] = useState<LoanAdvisorResult | null>(null);
+    const [copyError, setCopyError] = useState("");
     const [advisorResult, setAdvisorResult] = useState<LoanAdvisorResult | null>(null);
     const [isSubmitting, setIsSubmitting] = useState(false);
     // Synchronous guard: isSubmitting only takes effect after a re-render, so a second
@@ -343,18 +388,12 @@ export default function Dashboard() {
     const [loanApplications, setLoanApplications] = useState<LoanApplicationItem[]>([]);
     const [loanApplicationsLoading, setLoanApplicationsLoading] = useState(false);
     const [selectedApplicationId, setSelectedApplicationId] = useState<string | null>(null);
-    const [viewingId, setViewingId] = useState<string | null>(null);
-    const viewingApplication = loanApplications.find(item => item.id === viewingId);
     const [revision, setRevision] = useState(0);
-    const [showApplicationModal, setShowApplicationModal] = useState(false);
-    useEffect(() => {
-        if (viewingId && !viewingApplication) {
-            setShowApplicationModal(false);
-            setViewingId(null);
-        }
-    }, [viewingId, viewingApplication]);
+    const [showRecords, setShowRecords] = useState<boolean | null>(null);
+    const [deletingLoan, setDeletingLoan] = useState<string | null>(null);
+    const [deleteMessage, setDeleteMessage] = useState("");
     const [disbursements, setDisbursements] = useState<DisbursementItem[]>([]);
-    const [repayments, setRepayments] = useState<RepaymentItem[]>([]);
+    const [scheduleRows, setRepayments] = useState<RepaymentItem[]>([]);
     const [repaymentsLoading, setRepaymentsLoading] = useState(false);
 
     // KYC workflow
@@ -367,6 +406,8 @@ export default function Dashboard() {
     const [previousDocuments, setPreviousDocuments] = useState<ReusableDocument[]>([]);
     const [showPreviousDocs, setShowPreviousDocs] = useState(false);
     const [agreement, setAgreement] = useState<LoanAgreement | null>(null);
+    const [editingBank, setEditingBank] = useState(false);
+    const [bankUnavailable, setBankUnavailable] = useState(false);
     const [bankForm, setBankForm] = useState(EMPTY_BANK_FORM);
     const [savedBankDetails, setSavedBankDetails] = useState<{
         account_holder_name: string;
@@ -376,6 +417,10 @@ export default function Dashboard() {
         account_type: string;
         is_verified: boolean;
         verification_ref?: string;
+        verification_status?: string;
+        verification_reason?: string;
+        proof_document_id?: string | null;
+        proof_type?: string | null;
         requires_reentry?: boolean;
     } | null>(null);
     const [agreementConsent, setAgreementConsent] = useState(false);
@@ -399,8 +444,6 @@ export default function Dashboard() {
     const [showPaymentGateway, setShowPaymentGateway] = useState(false);
     const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>(null);
     const [paymentStep, setPaymentStep] = useState<'method' | 'details' | 'processing' | 'success'>('method');
-    const [netBankingStep, setNetBankingStep] = useState<'select' | 'login'>('select');
-    const [paymentData, setPaymentData] = useState(EMPTY_PAYMENT_DATA);
     const [paymentResult, setPaymentResult] = useState<{ amount: number; reference: string } | null>(null);
 
     // Activity, sessions, tickets, notifications
@@ -594,30 +637,37 @@ export default function Dashboard() {
     });
 
     // =========== LOAN APPLICATION ACTIONS ===========
-    const handleViewApplication = (applicationId: string) => {
-        const application = loanApplications.find(app => app.id === applicationId);
-        if (application) {
-            setViewingId(application.id);
-            setShowApplicationModal(true);
-        }
-    };
-
-    const handleRequestDelete = guardAction(activeActions, "handleRequestDelete", async (applicationId: string) => {
-        if (!confirm('Are you sure you want to request deletion of this application?\n\nAn admin will review your request.')) return;
+    const deleteAssessment = guardAction(activeActions, "deleteAssessment", async (app: LoanApplicationItem) => {
+        if (!app.can_delete || !confirm("Permanently delete assessment " + (app.tracking_id || app.id.slice(0,8)) +
+            " and its documents? This cannot be undone. Audit history is retained.")) return;
+        setDeletingLoan(app.id);
+        setDeleteMessage("");
         try {
-            const res = await authFetch(`/loan-applications/${applicationId}/request-delete`, {
-                method: 'POST',
-                body: JSON.stringify({ reason: 'User requested deletion' })
-            });
-            if (res.ok) {
-                alert('Delete request submitted successfully!\n\nAn admin will review your request shortly.');
-                fetchLoanApplications();
-            } else {
-                alert(`Failed to submit delete request: ${await errorDetail(res, 'Unknown error')}`);
+            const response = await authFetch("/loan-applications/" + encodeURIComponent(app.id), {method:"DELETE"});
+            if (!response.ok) throw Error(await errorDetail(response, "Unable to delete this assessment."));
+            setLoanApplications(rows => rows.filter(item => item.id !== app.id));
+            if (advisorResult?.application_id === app.id) setAdvisorResult(null);
+            if (selectedApplicationId === app.id) setSelectedApplicationId(null);
+            if (kycApplicationRef.current === app.id) {
+                kycApplicationRef.current = null;
+                setBankForm(EMPTY_BANK_FORM);
+                setSavedBankDetails(null);
+                setKycStatus(null);
             }
-        } catch (error) {
-            console.error("Failed to request delete:", error);
-            alert('Network error - please try again');
+            if (editingFrom?.application_id === app.id) {
+                setEditingFrom(null);
+                setLoanFormData(INITIAL_LOAN_FORM);
+                changeIntake(emptyIntake);
+            }
+            const result = await response.json();
+            setDeleteMessage(result.cleanup_pending
+                ? "Application deleted. Some uploaded files could not be removed. Contact support."
+                : "Application permanently deleted.");
+        } catch (err) {
+            setDeleteMessage((err as Error).message);
+        } finally {
+            setDeletingLoan(null);
+            void fetchLoanApplications(true);
         }
     });
 
@@ -702,6 +752,11 @@ export default function Dashboard() {
             }
             const result = await res.json();
             loanSubmitKey.current = null; // the application exists: the next submission is a new attempt
+            setHasSavedDraft(false);
+            setDraftStatus("");
+            setEditingFrom(null);
+            setAssessmentPage("Prediction");
+            setCopyError("");
             setAdvisorResult({
                 application_id: result.id,
                 tracking_id: result.tracking_id || result.id.slice(0, 8).toUpperCase(),
@@ -753,6 +808,8 @@ export default function Dashboard() {
         setAgreementConsent(false);
         setSignaturePng(null);
         setSavedBankDetails(null);
+        setEditingBank(false);
+        setBankUnavailable(false);
         setBankForm(EMPTY_BANK_FORM);
         setKycSuccess('');
         setKycError('');
@@ -776,26 +833,37 @@ export default function Dashboard() {
                 setKycStatus(data);
                 if (!silent || kycReadFailed.current) setKycError('');
                 kycReadFailed.current = false;
+                let readyForReview = false;
                 try {
                     const bankRes = await authFetch(`/kyc/${appId}/bank-details`);
                     if (bankRes.ok) {
                         const bankJson = await bankRes.json();
-                        if (current()) setSavedBankDetails(bankJson?.bank_details ?? null);
-                    }
+                        const bank = bankJson?.bank_details;
+                        readyForReview = !bank?.requires_reentry && !!bank?.proof_document_id &&
+                            ["PRELIMINARY", "VERIFIED"].includes(bank.verification_status);
+                        if (current()) {
+                            setBankUnavailable(false);
+                            setSavedBankDetails(bank ?? null);
+                        }
+                    } else throw Error("Bank details unavailable");
                 } catch {
-                    // ignore bank details fetch error
+                    if (current()) setBankUnavailable(true);
+                    return;
                 }
                 if (!current()) return;
                 // The agreement GET issues a contract. Only fetch on explicit customer action.
-                if (data.step_2_bank_details !== 'COMPLETED' || !data.can_proceed_to_bank) {
+                if (data.step_2_bank_details !== 'COMPLETED' || !data.can_proceed_to_bank ||
+                    (data.offer_required && !data.offer_accepted)) {
                     ++agreementRead.current;
                     setAgreement(null);
                     setAgreementConsent(false);
                     setSignaturePng(null);
                 }
                 if (!data.can_proceed_to_bank) setKycStep(1);
-                else if (data.step_2_bank_details !== 'COMPLETED') setKycStep(2);
+                else if (silent && !bankUnavailable && !data.review_submitted && (kycStep === 1 || kycStep === 2) && kycStatus?.can_proceed_to_bank) return;
                 else if (data.step_3_agreement === 'COMPLETED') setKycStep(4);
+                else if (readyForReview) setKycStep(3);
+                else if (data.step_2_bank_details !== 'COMPLETED') setKycStep(2);
                 else setKycStep(3);
             } else if (res.status === 403 || res.status === 404) {
                 if (!current()) return;
@@ -804,7 +872,6 @@ export default function Dashboard() {
                 kycReadFailed.current = true;
                 setKycStatus(null);
                 setKycError(reason);
-                setAdvisorResult(null);
             } else {
                 // Any other failure must set an error, otherwise the auto-fetch would retry forever
                 if (!current()) return;
@@ -822,13 +889,13 @@ export default function Dashboard() {
             kycReadFailed.current = true;
             setKycError('Unable to fetch KYC status. Please try again.');
             setKycStatus(null);
-            setAdvisorResult(null);
         } finally {
             if (current()) { loadingKyc.current = false; setKycLoading(false); }
         }
     };
 
-    const uploadDocument = guardAction(activeActions, (appId: string, docType: string, _category: string, _file: File) => "upload:"+appId+":"+docType, async (appId: string, docType: string, docCategory: string, file: File, input?: HTMLInputElement) => {
+    const uploadDocument = guardAction(activeActions, (appId: string, docType: string, _category: string, _file: File) => "upload:"+appId+":"+docType, async (appId: string, docType: string, docCategory: string, file: File, input?: HTMLInputElement, replaceId?: string) => {
+        if (input) input.value = '';
         setKycError('');
         setKycSuccess('');
         if (file.size > 5 * 1024 * 1024) return setKycError('File size must be less than 5MB');
@@ -839,12 +906,14 @@ export default function Dashboard() {
         formData.append('file', file);
         formData.append('document_type', docType);
         formData.append('document_category', docCategory);
+        if (replaceId) formData.append('replace_id', replaceId);
         try {
             const res = await authFetch(`/kyc/${appId}/documents`, { method: 'POST', body: formData });
             if (res.ok) {
                 const result = await res.json();
-                setKycSuccess(`${docCategory} document uploaded successfully! (${result.total_uploaded} documents uploaded)`);
-                fetchKycStatus(appId);
+                setKycSuccess(docCategory === "CANCELLED_CHEQUE" ? "Cancelled cheque saved." : `${docCategory.replace(/_/g, " ")} uploaded successfully. Total documents uploaded: ${result.total_uploaded}.`);
+                if (replaceId) setKycSuccess("File replaced. The new document is awaiting verification.");
+                await fetchKycStatus(appId, true);
             } else {
                 setKycError(await errorDetail(res, 'Upload failed'));
             }
@@ -857,11 +926,13 @@ export default function Dashboard() {
     });
 
     const deleteDocument = guardAction(activeActions, "deleteDocument", async (appId: string, documentId: string) => {
+        setKycError('');
+        setKycSuccess('');
         try {
             const res = await authFetch(`/kyc/${appId}/documents/${documentId}`, { method: 'DELETE' });
             if (res.ok) {
-                setKycSuccess('Document deleted successfully');
-                fetchKycStatus(appId);
+                setKycSuccess('File removed from this application.');
+                await fetchKycStatus(appId, true);
             } else {
                 setKycError(await errorDetail(res, 'Failed to delete document'));
             }
@@ -907,6 +978,7 @@ export default function Dashboard() {
 
     const submitBankDetails = guardAction(activeActions, "submitBankDetails", async (appId: string) => {
         setKycError('');
+        setKycSuccess('');
         if (bankForm.account_number !== bankForm.confirm_account_number) return setKycError('Account numbers do not match');
         try {
             const res = await authFetch(`/kyc/${appId}/bank-details`, { method: 'POST', body: JSON.stringify(bankForm) });
@@ -914,8 +986,10 @@ export default function Dashboard() {
                 const result = await res.json();
                 await fetchKycStatus(appId);
                 if (kycApplicationRef.current !== appId) return;
-                if (result.is_verified && !result.requires_reentry) {
-                    setKycSuccess('Bank details submitted and verified successfully!');
+                if ((result.verification_status === 'PRELIMINARY' || result.is_verified) && !result.requires_reentry) {
+                    setEditingBank(false);
+                    setBankForm(EMPTY_BANK_FORM);
+                    setKycSuccess(result.is_verified ? 'Bank account verified.' : 'Bank details saved.');
                 } else {
                     setKycSuccess('');
                     setKycError(result.verification_reason || result.message || 'Bank verification failed. Please correct your details.');
@@ -942,7 +1016,12 @@ export default function Dashboard() {
                 setKycError('');
             } else {
                 const reason = await errorDetail(res, 'Unable to load the loan agreement. Please try again.');
-                if (current()) setKycError(reason);
+                if (current()) {
+                    if (reason.includes("Awaiting final verification")) {
+                        setKycError("");
+                        await fetchKycStatus(appId);
+                    } else setKycError(reason);
+                }
             }
         } catch (error) {
             if (!current()) return;
@@ -1003,11 +1082,15 @@ export default function Dashboard() {
     });
 
     // =========== DERIVED DATA (from real API data) ===========
+    const stages = new Map(loanApplications.map(loan => [loan.id, loan.lifecycle_status || loan.decision]));
+    const hasPayout = Array.from(stages.values()).some(stage => ["DISBURSED", "REPAYING", "CLOSED"].includes(stage));
+    const repayments = scheduleRows.filter(row => ["DISBURSED", "REPAYING", "CLOSED"].includes(stages.get(row.application_id) || ""));
     const unpaidRepayments = repayments
-        .filter(r => r.payment_status !== 'PAID')
-        .sort((a, b) => +new Date(a.due_date) - +new Date(b.due_date));
+        .filter(r => ["DISBURSED", "REPAYING"].includes(stages.get(r.application_id) || "") &&
+            ["DUE", "OVERDUE"].includes(r.payment_status) && !r.payment_amount && Number(r.emi_amount) > 0)
+        .sort((a, b) => +new Date(a.due_date) - +new Date(b.due_date) || a.emi_number - b.emi_number);
     const nextDueEmi = unpaidRepayments[0] || null;
-    const activeLoan = loanApplications.find(l => l.decision === 'DISBURSED' && l.lifecycle_status !== 'CLOSED') || null;
+    const activeLoan = loanApplications.find(l => ["DISBURSED", "REPAYING"].includes(stages.get(l.id) || "")) || null;
     const activeLoanUnpaid = activeLoan ? unpaidRepayments.filter(r => r.application_id === activeLoan.id) : [];
     const activeLoanHasSchedule = !!activeLoan && repayments.some(r => r.application_id === activeLoan.id);
     const activeLoanOutstanding = activeLoan
@@ -1018,7 +1101,7 @@ export default function Dashboard() {
     // =========== PAYMENT GATEWAY ===========
     const [paymentTarget, setPaymentTarget] = useState<RepaymentItem | null>(null);
     const handlePayNow = () => {
-        if (!nextDueEmi) {
+        if (!nextDueEmi?.simulation_enabled) {
             alert('No pending EMI to pay.');
             return;
         }
@@ -1026,30 +1109,17 @@ export default function Dashboard() {
         setShowPaymentGateway(true);
         setPaymentStep('method');
         setPaymentMethod(null);
-        setNetBankingStep('select');
         setPaymentResult(null);
     };
 
-    const handlePaymentMethodSelect = (method: PaymentMethod) => {
-        setPaymentMethod(method);
-        setPaymentStep('details');
-        if (method === 'netbanking') setNetBankingStep('select');
-    };
-
-    const handleBankSelect = (bank: string) => {
-        setPaymentData(prev => ({ ...prev, bankName: bank }));
-        setNetBankingStep('login');
-    };
-
-    /** Records the EMI payment through the repayments API. Card/bank credentials are never sent. */
     const processPayment = guardAction(activeActions, "processPayment", async () => {
-        if (!paymentTarget || paymentTarget.id !== nextDueEmi?.id || paymentTarget.emi_amount !== nextDueEmi?.emi_amount) {
+        if (!nextDueEmi?.simulation_enabled || !paymentTarget || paymentTarget.id !== nextDueEmi?.id || paymentTarget.emi_amount !== nextDueEmi?.emi_amount) {
             closePaymentGateway();
             alert('Your payment schedule changed. Review the updated instalment before paying.');
             return;
         }
         const emi = paymentTarget;
-        const reference = `PYMT-${Date.now()}`;
+        const reference = `SIM-${emi.id}`;
         const methodCode = { card: 'CARD', upi: 'UPI', netbanking: 'NETBANKING', wallet: 'WALLET' }[paymentMethod || 'upi'];
         setPaymentStep('processing');
         try {
@@ -1085,16 +1155,15 @@ export default function Dashboard() {
         setShowPaymentGateway(false);
         setPaymentStep('method');
         setPaymentMethod(null);
-        setNetBankingStep('select');
-        setPaymentData(EMPTY_PAYMENT_DATA);
     };
 
     // =========== EFFECTS ===========
     // Authentication guard
     useEffect(() => {
+        const accessToken = getToken();
         const userId = localStorage.getItem("user_id") || sessionStorage.getItem("user_id");
         const customerId = localStorage.getItem("customer_id") || sessionStorage.getItem("customer_id");
-        if (!userId && !customerId) {
+        if (!accessToken || (!userId && !customerId)) {
             setIsAuthenticated(false);
             navigate(location.search === "?section=apply" ? "/login?next=apply" : "/login", { replace: true });
             return;
@@ -1131,11 +1200,34 @@ export default function Dashboard() {
         if (isAuthenticated) fetchAccountData();
     }, [isAuthenticated]);
 
+    useEffect(() => {
+        if (!isAuthenticated) return;
+        authFetch("/loan-draft", { cache: "no-store" })
+            .then((response) => response.ok ? response.json() : null)
+            .then((draft) => setHasSavedDraft(!!draft))
+            .catch(() => setHasSavedDraft(false));
+    }, [isAuthenticated]);
+
     // Keep visible views in sync across independent admin/customer origins.
     // Quiet reads preserve forms and do not open a report or generate an agreement.
     const receiptId = advisorResult?.application_id;
-    const verificationOpen = !!selectedApplicationId &&
-        (loanApplications.find(item => item.id === selectedApplicationId)?.decision ?? "APPROVED") === "APPROVED";
+    const [security, setSecurity] = useState<{id:string; secured:boolean}>();
+    const [recordTab, setRecordTab] = useState("Application");
+    const managedLoan = loanApplications.find(item => item.id === receiptId)?.underwriting;
+    useEffect(() => {
+        if (!receiptId || managedLoan === false) return;
+        const controller = new AbortController();
+        void authFetch("/underwriting/" + encodeURIComponent(receiptId), {signal:controller.signal, cache:"no-store"})
+            .then(async response => {
+                if (!response.ok) return;
+                const data = await response.json();
+                if (!controller.signal.aborted && typeof data.secured === "boolean")
+                    setSecurity({id:receiptId, secured:data.secured || data.policy.collateral || Object.keys(data.assets).length > 0});
+            }).catch(() => { /* Keep the step accessible if the case cannot be loaded. */ });
+        return () => controller.abort();
+    }, [receiptId, managedLoan]);
+    const selectedLoan = loanApplications.find(item => item.id === selectedApplicationId);
+    const verificationOpen = !!selectedApplicationId && (!selectedLoan || canVerify(selectedLoan));
     useEffect(() => {
         if (!isAuthenticated) return;
         const refresh = (silent: boolean) => {
@@ -1188,7 +1280,7 @@ export default function Dashboard() {
             window.removeEventListener("online", sync);
             document.removeEventListener("visibilitychange", sync);
         };
-    }, [activeSection, isAuthenticated, receiptId, selectedApplicationId, verificationOpen]);
+    }, [activeSection, isAuthenticated, receiptId, selectedApplicationId, verificationOpen, kycStep, kycStatus?.can_proceed_to_bank, bankUnavailable]);
 
     // Documents are listed per application, so reload them when the application list changes
     useEffect(() => {
@@ -1214,7 +1306,8 @@ export default function Dashboard() {
 
     const handleSectionChange = (key: SectionKey) => {
         // Opening "Apply for Loan" from the menu starts from the form, not a stale KYC screen
-        if (key === 'apply' && selectedApplicationId) {
+        if (key === "apply") {
+            setAdvisorResult(null);
             setSelectedApplicationId(null);
             setKycStatus(null);
             setKycError('');
@@ -1224,6 +1317,9 @@ export default function Dashboard() {
     };
 
     const openKycFor = (applicationId: string) => {
+        const app = loanApplications.find(item => item.id === applicationId);
+        if (app) setAdvisorResult({application_id: app.id, tracking_id: app.tracking_id || app.id.slice(0,8), decision: app.decision});
+        setAssessmentPage("KYC & bank");
         resetKycFor(applicationId);
         setKycLoading(false);
         setKycStatus(null);
@@ -1231,6 +1327,43 @@ export default function Dashboard() {
         setSelectedApplicationId(applicationId);
         setActiveSection('apply');
     };
+
+    const showAssessment = (result: LoanAdvisorResult, page: LoanTab = "Prediction") => {
+        setSelectedApplicationId(null);
+        setKycStatus(null);
+        setAssessmentPage(page);
+        setAdvisorResult(result);
+        setEditingFrom(null);
+        setCopyError("");
+        setActiveSection("apply");
+    };
+    const openSavedAssessment = (app: LoanApplicationItem, page: LoanTab = "Prediction") =>
+        showAssessment({application_id: app.id, tracking_id: app.tracking_id || app.id.slice(0,8), decision: app.decision}, page);
+    const copyAssessment = guardAction(activeActions, "copyAssessment", async (result: LoanAdvisorResult) => {
+        setCopyError("");
+        try {
+            const response = await authFetch("/my-loans/" + encodeURIComponent(result.application_id), {cache: "no-store"});
+            if (!response.ok) throw Error();
+            const snapshot = await response.json();
+            if (!snapshot.form) throw Error();
+            const form = Object.fromEntries(Object.entries(INITIAL_LOAN_FORM).map(([key, initial]) => {
+                const value = snapshot.form[key] ?? initial;
+                return [key, typeof initial === "string" ? String(value) : value];
+            })) as typeof INITIAL_LOAN_FORM;
+            setLoanFormData(form);
+            changeIntake({...emptyIntake, ...snapshot.original});
+            setSelectedApplicationId(null);
+            setEditingFrom(result);
+            setDraftStatus("");
+            setFormError("");
+            setAdvisorResult(null);
+        } catch {
+            setCopyError("Could not open the saved inputs. Please try again.");
+        }
+    });
+    useEffect(() => {
+        if (activeSection === "apply") document.getElementById("loan-workflow")?.scrollIntoView?.({block: "start"});
+    }, [activeSection, receiptId, assessmentPage, selectedApplicationId, kycStep]);
 
     const getRealSecurityData = () => {
         if (sessions.length === 0) return profileData!.security;
@@ -1289,9 +1422,9 @@ export default function Dashboard() {
         unpaidRepayments.forEach((r) => {
             const days = Math.ceil((+new Date(r.due_date) - +today) / 86400000);
             if (r.payment_status === 'OVERDUE' || days < 0) {
-                alerts.push({ id: `od-${r.id}`, type: 'warning', message: `EMI #${r.emi_number} is overdue (${formatCurrency(r.emi_amount)})`, action: 'Pay Now', onAction: () => setActiveSection('repayments') });
+                alerts.push({ id: `od-${r.id}`, type: 'warning', message: `EMI #${r.emi_number} is overdue (${formatCurrency(r.emi_amount)})`, action: 'View schedule', onAction: () => setActiveSection('repayments') });
             } else if (days <= 7) {
-                alerts.push({ id: `due-${r.id}`, type: 'warning', message: `EMI due in ${days} day${days === 1 ? '' : 's'}`, action: 'Pay Now', onAction: () => setActiveSection('repayments') });
+                alerts.push({ id: `due-${r.id}`, type: 'warning', message: `EMI due in ${days} day${days === 1 ? '' : 's'}`, action: 'View schedule', onAction: () => setActiveSection('repayments') });
             }
         });
         loanApplications
@@ -1445,15 +1578,35 @@ export default function Dashboard() {
     // MY LOANS SECTION
     const renderLoansSection = () => {
         // Data is loaded by the section effect; fetching here during render looped forever when the list was empty
+        const drafts = loanApplications.filter(app => app.can_delete);
+        const records = loanApplications.filter(app => !app.can_delete);
+        const viewingRecords = showRecords ?? (!drafts.length && !hasSavedDraft && records.length > 0);
+        const visibleLoans = viewingRecords ? records : drafts;
         return (
             <div className="space-y-6">
                 <div className="p-6 bg-gray-800 rounded-2xl border border-gray-700">
-                    <h3 className="text-xl font-semibold text-white mb-6">My Loan Applications</h3>
+                    <h3 className="text-xl font-semibold text-white mb-6">My Loans</h3>
+                    <div className="mb-5 flex flex-wrap gap-2 rounded-xl bg-slate-950/60 p-1">
+                        {[false, true].map(record => <button key={String(record)} type="button"
+                            aria-pressed={viewingRecords === record}
+                            onClick={() => { setShowRecords(record); setDeleteMessage(""); }}
+                            className={`flex-1 rounded-lg px-4 py-3 text-sm font-semibold ${viewingRecords === record ? "bg-teal-300 text-slate-950" : "text-slate-300 hover:bg-slate-800"}`}>
+                            {record ? "Loan records" : "Unfinished applications"} ({record ? records.length : drafts.length + Number(!!hasSavedDraft)})
+                        </button>)}
+                    </div>
+                    {deleteMessage && <p role="status" className="mb-4 text-sm text-slate-200">{deleteMessage}</p>}
+                    {!viewingRecords && hasSavedDraft && <div className="mx-auto mb-6 max-w-lg rounded-xl border border-teal-500/40 bg-teal-500/10 p-5 text-left">
+                                <p className="text-teal-300 text-sm font-semibold mb-1">Saved draft application</p>
+                                <p className="text-white font-medium">Your loan application draft is ready to continue.</p>
+                                <p className="text-gray-400 text-sm mt-1 mb-4">It has not been submitted for assessment yet.</p>
+                                <button disabled={discardingDraft} onClick={resumeDraftFromLoans} className="px-4 py-2 bg-teal-500 hover:bg-teal-600 rounded-lg text-white font-medium transition">Resume draft</button>
+                                <button disabled={discardingDraft} onClick={discardDraft} className="ml-4 text-sm text-slate-300 hover:text-rose-300">Discard saved draft</button>
+                            </div>}
                     {loanApplicationsLoading ? (
                         <p className="text-gray-400">Loading your loan applications...</p>
-                    ) : loanApplications.length === 0 ? (
+                    ) : visibleLoans.length === 0 ? (
                         <div className="text-center py-8">
-                            <p className="text-gray-400 mb-4">No loan applications found.</p>
+                            {(viewingRecords || !hasSavedDraft) && <p className="text-gray-400 mb-4">{viewingRecords ? "No loan records yet." : "No unfinished applications."}</p>}
                             <button
                                 onClick={() => setActiveSection('apply')}
                                 className="px-4 py-2 bg-teal-500 hover:bg-teal-600 rounded-lg text-white font-medium transition"
@@ -1476,21 +1629,21 @@ export default function Dashboard() {
                                     </tr>
                                 </thead>
                                 <tbody>
-                                    {loanApplications.map((app) => (
+                                    {visibleLoans.map((app) => (
                                         <tr key={app.id} className="border-b border-white/5 hover:bg-white/5 transition">
                                             <td className="py-4 px-4 text-white font-mono text-sm text-center">{app.tracking_id || app.id.slice(0, 8)}</td>
                                             <td className="py-4 px-4 text-white text-center">{purposeLabel(app.loan_purpose)}</td>
                                             <td className="py-4 px-4 text-white text-right">{formatCurrency(app.loan_amount)}</td>
                                             <td className="py-4 px-4 text-center">
-                                                <span className={`px-3 py-1 rounded-full text-sm ${app.decision === 'APPROVED' ? 'bg-green-500/20 text-green-400' :
+                                                <span className={`inline-flex items-center justify-center px-3 py-1 rounded-xl text-xs ${app.decision === 'APPROVED' ? 'bg-green-500/20 text-green-400' :
                                                     app.decision === 'REJECTED' ? 'bg-red-500/20 text-red-400' :
                                                         'bg-yellow-500/20 text-yellow-400'
                                                     }`}>
-                                                    {statusLabel(app.lifecycle_status || app.decision)}
+                                                    {customerStage(app)}
                                                 </span>
                                             </td>
                                             <td className="py-4 px-4 text-center">
-                                                {app.decision === 'APPROVED' ? (
+                                                {canVerify(app) ? (
                                                     <span className={`px-3 py-1 rounded-full text-xs inline-block ${kycBadge(app.kyc_status)}`}>
                                                         {kycLabel(app.kyc_status)}
                                                     </span>
@@ -1501,28 +1654,14 @@ export default function Dashboard() {
                                             <td className="py-4 px-4 text-gray-400 text-sm text-center">{new Date(app.created_at).toLocaleDateString()}</td>
                                             <td className="py-4 px-4 text-center">
                                                 <div className="flex items-center justify-center gap-2 flex-wrap">
-                                                    {app.decision === 'APPROVED' && app.kyc_status !== 'COMPLETED' && (
-                                                        <button
-                                                            onClick={() => openKycFor(app.id)}
-                                                            className="px-3 py-1.5 bg-teal-500/20 hover:bg-teal-500/30 text-teal-400 rounded-lg text-sm font-medium transition whitespace-nowrap"
-                                                        >
-                                                            Complete KYC
-                                                        </button>
-                                                    )}
-                                                    <button
-                                                        onClick={() => handleViewApplication(app.id)}
-                                                        className="px-3 py-1.5 bg-blue-500/20 hover:bg-blue-500/30 text-blue-400 rounded-lg text-sm font-medium transition whitespace-nowrap"
-                                                    >
-                                                        View
+                                                    <button disabled={deletingLoan === app.id} onClick={() => { setRecordTab("Application"); openSavedAssessment(app, app.review_submitted ? "Records" : "Prediction"); }}
+                                                        className="inline-flex items-center gap-2 rounded-lg bg-teal-300 px-3 py-2 text-sm font-semibold text-slate-950 hover:bg-teal-200 whitespace-nowrap">
+                                                        <FolderOpen size={16}/>{app.review_submitted ? "Track application" : "Open loan"}
                                                     </button>
-                                                    {app.decision !== 'DISBURSED' && (
-                                                        <button
-                                                            onClick={() => handleRequestDelete(app.id)}
-                                                            className="px-3 py-1.5 bg-red-500/20 hover:bg-red-500/30 text-red-400 rounded-lg text-sm font-medium transition whitespace-nowrap"
-                                                        >
-                                                            Delete Request
-                                                        </button>
-                                                    )}
+                                                    {app.can_delete && <button disabled={!!deletingLoan} onClick={() => deleteAssessment(app)}
+                                                        className="inline-flex items-center gap-1.5 rounded-lg px-2 py-2 text-sm font-medium text-rose-300 hover:bg-rose-500/10 disabled:opacity-50">
+                                                        <Trash2 size={16}/>{deletingLoan === app.id ? "Deleting…" : "Delete"}
+                                                    </button>}
                                                 </div>
                                             </td>
                                         </tr>
@@ -1533,7 +1672,7 @@ export default function Dashboard() {
                     )}
                 </div>
 
-                {/* Bank Transactions - Received Payments */}
+                {disbursements.length > 0 && hasPayout && (
                 <div className="p-6 bg-gradient-to-br from-green-900/30 to-teal-900/30 rounded-2xl border border-green-500/30">
                     <div className="flex items-center gap-3 mb-6">
                         <div className="p-2 bg-green-500/20 rounded-lg">
@@ -1542,14 +1681,7 @@ export default function Dashboard() {
                         <h3 className="text-xl font-semibold text-white">Bank Transactions - Amount Received</h3>
                     </div>
 
-                    {disbursements.length === 0 ? (
-                        <div className="text-center py-8">
-                            <CreditCard className="w-12 h-12 text-gray-500 mx-auto mb-4" />
-                            <p className="text-gray-400">No bank transactions yet.</p>
-                            <p className="text-gray-500 text-sm mt-2">Once your loan is approved and disbursed, the transaction details will appear here.</p>
-                        </div>
-                    ) : (
-                        <div className="space-y-4">
+                    <div className="space-y-4">
                             {disbursements.map((disbursement) => (
                                 <div key={disbursement.id} className="p-4 bg-gray-800/50 rounded-xl border border-green-500/20 hover:border-green-500/40 transition">
                                     <div className="flex items-center justify-between mb-3">
@@ -1589,61 +1721,109 @@ export default function Dashboard() {
                                 </div>
                             ))}
                         </div>
-                    )}
-                </div>
+
+                </div>)}
             </div>
         );
     };
 
+
     // APPLY FOR LOAN SECTION - Bank-Grade AI Loan Advisor
 
     const renderApplySection = () => {
-        const selected = loanApplications.find(app => app.id === selectedApplicationId);
-        if (selected && selected.decision !== "APPROVED") {
-            return <div className="space-y-4 rounded-2xl bg-gray-900 p-6 text-gray-200">
-                <h2 className="text-xl text-white">{statusLabel(selected.lifecycle_status || selected.decision)}</h2>
-                <p>Verification is no longer open for this application.</p>
-                <button className="text-teal-300" onClick={() => handleSectionChange("loans")}>My applications</button>
-            </div>;
-        }
-        // KYC PAGE TRANSITION: If navigating to KYC from loan applications list
-        if (selectedApplicationId && activeSection === 'apply') {
-            return renderKYCSection(selectedApplicationId);
-        }
-        
         if (advisorResult) {
             const { application_id: id, tracking_id } = advisorResult;
-            const latest = loanApplications.find(app => app.id === id);
-            const decision = latest?.decision ?? advisorResult.decision;
-            const stage = latest?.lifecycle_status || decision;
-            return <div className="mx-auto max-w-2xl space-y-5 rounded-2xl border border-gray-700 bg-gray-900 p-6 text-gray-200">
-                <h2 className="text-2xl font-semibold text-white">Application received</h2>
-                <p>Reference <strong>{tracking_id}</strong></p>
-                <p aria-live="polite">{statusLabel(stage)}</p>
-                <p>{stage === "DOCUMENTS_REQUIRED" ? "Check your notifications for the requested documents." :
-                    stage === "PENDING_REVIEW" ? "Under review. We’ll let you know if more information is needed." :
-                    stage === "APPROVED" ? "Provisionally approved. Complete the verification steps to continue." :
-                    decision === "REJECTED" ? "Application declined. Contact support for decision details." : ""}</p>
-                <ApplicationAnalysis key={id} id={id} request={authFetch} download={downloadBlob}/>
-                {id&&<SecurityCase key={"case"+id} id={id} request={authFetch}/>}
-                <div className="flex flex-wrap gap-4">
-                    {decision === "APPROVED" && latest?.kyc_status !== "COMPLETED" && <button onClick={() => openKycFor(id)} className="rounded-lg bg-teal-300 text-gray-950 px-4 py-2">Continue to verification</button>}
-                    <button onClick={() => {setAdvisorResult(null); handleSectionChange("loans")}} className="text-teal-300">My applications</button>
-                    <button onClick={() => setAdvisorResult(null)} className="text-gray-300">New application</button>
-                </div>
-            </div>;
+            const app = loanApplications.find(item => item.id === id);
+            const decision = app?.decision || advisorResult.decision;
+            const rejected = decision === "REJECTED" || app?.lifecycle_status === "REJECTED";
+            const managed = !rejected && (app?.underwriting ?? true);
+            const canContinue = !rejected && (app ? canVerify(app) : decision === "APPROVED");
+            const unsecured = security?.id === id && !security.secured;
+            const tabs = loanTabs.filter(([name]) => name === "Prediction" ||
+                (name === "KYC & bank" ? canContinue : managed && !(unsecured && name === evidenceSections[2])));
+            const current = (assessmentPage === "Records" || tabs.some(([name]) => name === assessmentPage)) ? assessmentPage : "Prediction";
+            const index = tabs.findIndex(([name]) => name === current);
+            const evidence = evidenceSections.find(name => name === current);
+            const chooseTab = (name: LoanTab) => {
+                setRecordTab("Application");
+                if (name === "KYC & bank" && selectedApplicationId === id) {
+                    setAssessmentPage(name);
+                    void fetchKycStatus(id, true);
+                } else if (name === "KYC & bank") openKycFor(id);
+                else setAssessmentPage(name);
+            };
+            return <section id="loan-workflow" data-prediction={current === "Prediction"} data-step={current} className="mx-auto max-w-6xl scroll-mt-28 space-y-5 rounded-2xl border border-slate-700 bg-gray-900 p-4 text-slate-200 sm:p-6">
+                <header className="flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                        <button className="text-sm text-teal-300" onClick={() => handleSectionChange("loans")}>← My Loans</button>
+                        <h2 className="mt-2 text-2xl font-bold text-white">{current === "Records" ? "Loan records" : "Loan application"}</h2>
+                        <button type="button" className="my-2 flex items-center gap-2 rounded-lg border border-slate-600 px-3 py-2 text-sm text-teal-200"
+                            onClick={() => chooseTab(current === "Records" ? (canContinue ? "KYC & bank" : "Prediction") : "Records")}>
+                            <FolderOpen size={16}/>{current === "Records" ? (canContinue && app?.review_submitted ? "View loan agreement" : "Back to application") : "View loan records"}
+                        </button>
+                        <button title="Copy reference" className="text-sm text-slate-400" onClick={() => navigator.clipboard.writeText(tracking_id)}>Reference <span className="font-mono text-teal-300">{tracking_id}</span></button>
+                    </div>
+                    {app && <div className="text-right">
+                        <p className="font-semibold text-white">{purposeLabel(app.loan_purpose)} · {formatCurrency(app.loan_amount)}</p>
+                        <p className="text-sm text-teal-200">{customerStage(app)}</p>
+                    </div>}
+                </header>
+                {current !== "Records" && <nav aria-label="Application steps" className="grid grid-cols-2 gap-1 rounded-2xl border border-slate-700 bg-slate-950/60 p-1.5 sm:grid-cols-3 xl:flex">
+                    {tabs.map(([name, Icon]) => <button key={name} type="button" aria-pressed={current === name}
+                        onClick={() => chooseTab(name)}
+                        className={"flex flex-1 flex-col items-center justify-center gap-1.5 rounded-xl px-2 py-3 text-center text-xs font-semibold transition " +
+                            (current === name ? "bg-teal-300 text-slate-950" : "text-slate-300 hover:bg-slate-800")}>
+                        <Icon size={19}/>{name}
+                    </button>)}
+                </nav>}
+                {current === "Prediction" && <>
+                    <ApplicationAnalysis key={id} id={id} request={authFetch}
+                        decision={rejected ? "REJECTED" : decision} submitted={app?.review_submitted}
+                        onApply={rejected ? undefined : () => copyAssessment(advisorResult)}
+                        onNext={canContinue ? () => chooseTab("KYC & bank") : undefined}
+                        nextLabel={app?.review_submitted || app?.kyc_status === "IN_PROGRESS" ? "View Verification Status" : "Start KYC Verification"}/>
+                    {copyError && <p role="alert" className="text-rose-300">{copyError}</p>}
+                </>}
+                {evidence && <section className="loan-stage">
+                    {evidence !== evidenceSections[2] && <p className="stage-guide">{evidence === evidenceSections[0] ? "Confirm your loan purpose and upload the supporting documents." : "Invite a co-applicant or guarantor and track their consent and documents."}</p>}
+                    {app && collecting(app) && app.review_submitted && <p className="text-amber-200">Changing evidence requires resubmission for review.</p>}
+                    <SecurityCase key={id} id={id} request={authFetch} section={evidence}
+                        onBranch={() => { setRecordTab("Branch & custody"); setAssessmentPage("Records"); }}
+                        onSecurity={secured => setSecurity({id, secured})}
+                        onSaved={() => { void fetchLoanApplications(true); if (selectedApplicationId === id) void fetchKycStatus(id,true); }}/>
+                </section>}
+                {selectedApplicationId === id && canContinue &&
+                    <div className="loan-stage" hidden={current !== "KYC & bank"}>{renderKYCSection(id)}</div>}
+                {current === "Records" && <>
+                    <LoanCentre key={id} request={authFetch} id={id} initialTab={recordTab}/>
+                    {app && !managed && app.joint_requested && <JointReview request={authFetch} applicationId={id}/>}
+                    {app?.lifecycle_status === "DOCUMENTS_REQUIRED" && <button className="text-teal-300" onClick={() => handleSectionChange("notifications")}>Check document requests →</button>}
+                    <LifecycleTimeline reviewSubmitted={app && collecting(app) ? !!app.review_submitted : true} applicationId={id} currentStatus={app?.lifecycle_status} revision={revision} request={requestApplicationTimeline}/>
+                </>}
+                {current !== "Records" && (current !== "Prediction" || rejected || !app?.review_submitted) && <footer className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-700 pt-4 text-sm">
+                    {rejected ? <button className="text-teal-300" onClick={() => handleSectionChange("loans")}>Back to My Loans</button> :
+                     index === 0 ? null :
+                        <button onClick={() => chooseTab(tabs[index-1][0])}>← {tabs[index-1][0]}</button>}
+                    {!rejected && index+1 < tabs.length && current !== "KYC & bank" &&
+                        <button className="rounded-lg bg-teal-300 px-4 py-2 font-semibold text-slate-950" onClick={() => chooseTab(tabs[index+1][0])}>Continue to {tabs[index+1][0]} →</button>}
+                </footer>}
+            </section>;
         }
 
         // Otherwise show the application form
         return (
-            <div className="space-y-6">
+            <div id="loan-workflow" className="scroll-mt-28 space-y-6">
+                {editingFrom && <div className="space-y-2 rounded-xl bg-slate-900 p-4 text-slate-200">
+                    <button className="text-teal-300" onClick={() => showAssessment(editingFrom)}>← Return to saved prediction {editingFrom.tracking_id}</button>
+                    <p>Predicting again saves a separate assessment. Your previous application, documents and signatures stay with the original reference.</p>
+                </div>}
                 {/* Application Form */}
                 <div className="p-6 bg-gray-900 rounded-2xl border-2 border-purple-500">
                     <div className="flex items-center gap-3 mb-6">
                         <Sparkles className="w-6 h-6 text-purple-400" />
                         <div>
                             <h3 className="text-xl font-semibold text-white">Apply for a loan</h3>
-                            <p className="text-gray-400 text-sm">This form creates an application. <a href="/estimate" className="text-teal-300 underline">Get a private estimate instead</a></p>
+                            <p className="text-gray-400 text-sm">Your prediction is saved in My Loans. Send it for review after completing your documents. <a href="/estimate" className="text-teal-300 underline">Get a private estimate instead</a></p>
                         </div>
                     </div>
 
@@ -1654,8 +1834,11 @@ export default function Dashboard() {
                     )}
 
                     <div className="flex flex-wrap gap-4 text-teal-300 text-sm">
-                        <button type="button" onClick={()=>handleDraft(true)}>Save draft</button>
-                        <button type="button" onClick={()=>handleDraft(false)}>Resume saved draft</button>
+                        <button type="button" disabled={discardingDraft} onClick={()=>handleDraft(true)}>Save draft</button>
+                        {hasSavedDraft && <>
+                            <button type="button" disabled={discardingDraft} onClick={()=>handleDraft(false)}>Resume saved draft</button>
+                            <button type="button" disabled={discardingDraft} onClick={discardDraft} className="text-slate-300">Discard saved draft</button>
+                        </>}
                         <span role="status">{draftStatus}</span>
                     </div>
                     <SelectField label="Loan purpose" value={loanFormData.loan_purpose} onChange={v=>handleLoanFormChange("loan_purpose",v)}
@@ -1699,7 +1882,7 @@ export default function Dashboard() {
                         <p>{formatCurrency(Number(loanFormData.loan_amount))} · {loanFormData.loan_duration} months · {intake.role}</p>
                         <label className="flex items-start gap-3">
                             <input type="checkbox" className="mt-1" checked={reviewed} onChange={e=>setReviewed(e.target.checked)}/>
-                            I have reviewed these details and want to submit an application for assessment.
+                            I have reviewed these details and want to save this prediction in My Loans.
                         </label>
                     </div>
 
@@ -1713,12 +1896,12 @@ export default function Dashboard() {
                         {isSubmitting ? (
                             <>
                                 <div className="w-5 h-5 border-2 border-white/30 border-t-white rounded-full animate-spin" />
-                                Submitting application…
+                                Calculating prediction…
                             </>
                         ) : (
                             <>
                                 <Sparkles className="w-5 h-5" />
-                                Submit loan application
+                                {editingFrom ? "Predict again" : "Get loan prediction"}
                             </>
                         )}
                     </button>
@@ -1727,14 +1910,34 @@ export default function Dashboard() {
         );
     };
 
-    // KYC WORKFLOW SECTION - POST-APPROVAL ONLY
+    const submitForReview = guardAction(activeActions, "submitForReview", async (id: string) => {
+        setKycError("");
+        setKycSuccess("");
+        try {
+            const response = await authFetch("/kyc/" + encodeURIComponent(id) + "/submit-review", {method: "POST"});
+            if (!response.ok) throw Error(await errorDetail(response, "Unable to submit your application."));
+            await Promise.all([fetchKycStatus(id), fetchLoanApplications()]);
+            if (kycApplicationRef.current === id) {
+                setRecordTab("Application");
+                setAssessmentPage("Records");
+            }
+        } catch (error) {
+            if (kycApplicationRef.current === id) setKycError((error as Error).message);
+        }
+    });
     const renderKYCSection = (applicationId: string) => {
         if (!applicationId) return null;
+        const savedAccount = !!savedBankDetails && !savedBankDetails.requires_reentry &&
+            ["PRELIMINARY", "VERIFIED"].includes(savedBankDetails.verification_status ?? "");
+        const canReview = savedAccount && !!savedBankDetails?.proof_document_id &&
+            (kycStatus?.collecting || kycStatus?.awaiting_sanction || kycStatus?.step_2_bank_details === "COMPLETED");
+        const progress = kycStep;
+        const cheque = kycStatus?.documents.find(doc => ["BANK_PROOF_CANCELLED_CHEQUE","CANCELLED_CHEQUE"].includes(doc.document_type));
 
         // Show loading state (status is fetched by an effect, never during render)
         if (kycLoading && !kycStatus) {
             return (
-                <div className="mt-8 p-6 bg-gray-900 rounded-2xl border border-green-500/30">
+                <div className="space-y-4">
                     <div className="flex items-center justify-center py-12">
                         <div className="text-center">
                             <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-teal-500 mx-auto mb-4"></div>
@@ -1786,56 +1989,33 @@ export default function Dashboard() {
         }
 
         return (
-            <div className="mt-8 p-6 bg-gray-900 rounded-2xl border border-green-500/30">
-                {/* Back Button */}
-                <button
-                    onClick={() => {
-                        setKycStatus(null);
-                        // Opened from "My Loans": go back there instead of re-opening the same KYC screen
-                        if (selectedApplicationId) {
-                            setSelectedApplicationId(null);
-                            setActiveSection('loans');
-                        }
-                    }}
-                    className="flex items-center gap-2 text-gray-400 hover:text-white transition mb-6"
-                >
-                    <ChevronRight className="w-4 h-4 rotate-180" />
-                    Back to My Loans
-                </button>
-
-                <h3 className="text-2xl font-bold text-white mb-2 flex items-center gap-3">
-                    <Shield className="w-6 h-6 text-green-400" />
-                    Complete Your KYC
-                    <span className="text-sm font-normal text-gray-300 ml-2">Required for Disbursement</span>
-                </h3>
-                <p className="text-gray-400 mb-6 font-mono text-sm pl-9">
-                    Application Ref: <span className="text-teal-400">{applicationId.slice(0, 8).toUpperCase()}</span>
-                </p>
-
+            <div className="space-y-4">
+                {kycStep === 2 && <button className="mb-4 text-sm text-teal-300" onClick={() => setKycStep(1)}>← Back to KYC documents</button>}
+                {bankUnavailable && <p role="alert" className="rounded-lg bg-amber-950 p-3 text-amber-100">We could not load your bank details. We will retry automatically. You do not need to enter them again.</p>}
                 {/* KYC Stepper */}
-                <div className="flex items-center justify-between mb-8 relative">
+                <div className="kyc-progress flex items-center justify-between mb-8 relative">
                     <div className="absolute top-4 left-0 right-0 h-1 bg-gray-700 -z-10" />
                     <div
                         className="absolute top-4 left-0 h-1 bg-gradient-to-r from-teal-500 to-green-500 -z-10 transition-all duration-500"
-                        style={{ width: `${((kycStep - 1) / 3) * 100}%` }}
+                        style={{ width: `${((progress - 1) / 3) * 100}%` }}
                     />
 
                     {[
                         { step: 1, label: "Documents", icon: FileText },
                         { step: 2, label: "Bank Details", icon: CreditCard },
-                        { step: 3, label: "Agreement", icon: Shield },
+                        { step: 3, label: "Loan Agreement", icon: FileText },
                         { step: 4, label: "Complete", icon: CheckCircle },
                     ].map(({ step, label, icon: Icon }) => (
-                        <div key={step} className="flex flex-col items-center">
+                        <div key={step} aria-current={progress === step ? "step" : undefined} className="flex min-w-0 flex-col items-center text-center">
                             <div
-                                className={`w-8 h-8 rounded-full flex items-center justify-center transition-all ${kycStep >= step
+                                className={`w-8 h-8 rounded-full flex items-center justify-center transition-all ${progress >= step
                                     ? 'bg-gradient-to-r from-teal-500 to-green-500 text-white'
                                     : 'bg-gray-700 text-gray-400'
                                     }`}
                             >
                                 <Icon className="w-4 h-4" />
                             </div>
-                            <span className={`text-xs mt-2 ${kycStep >= step ? 'text-green-400' : 'text-gray-500'}`}>
+                            <span className={`text-[10px] sm:text-xs mt-2 ${progress >= step ? 'text-green-400' : 'text-gray-500'}`}>
                                 {label}
                             </span>
                         </div>
@@ -1859,7 +2039,7 @@ export default function Dashboard() {
                     <div className="space-y-4">
                         <h4 className="text-lg font-semibold text-white flex items-center gap-2">
                             <FileText className="w-5 h-5 text-teal-400" />
-                            Step 1: Upload Identity & Address Proof
+                            Upload Identity & Address Proof
                         </h4>
                         <p className="text-gray-400 text-sm">Upload required documents. Bank statement must be fresh (within last 3-6 months).</p>
 
@@ -1932,7 +2112,7 @@ export default function Dashboard() {
                                 { label: "Aadhaar Card", type: "ADDRESS_PROOF", code: "AADHAAR", icon: FileText, desc: "Identity - Can reuse from previous application", reusable: true },
                                 { label: "PAN Card", type: "ID_PROOF", code: "PAN", icon: FileText, desc: "Identity - Can reuse from previous application", reusable: true },
                                 { label: "Bank Statement", type: "ADDRESS_PROOF", code: "BANK_STATEMENT", icon: CreditCard, desc: "⚠️ REQUIRED FRESH - Last 3-6 months", reusable: false },
-                                { label: "Passport (Optional)", type: "ADDRESS_PROOF", code: "PASSPORT", icon: Shield, desc: "Additional identity proof", reusable: true }
+                                { label: "Passport (Optional)", type: "ID_PROOF", code: "PASSPORT", icon: Shield, desc: "Additional identity proof", reusable: true }
                             ].map((doc) => {
                                 const Icon = doc.icon;
                                 const isUploaded = kycStatus?.documents.some(d => d.document_type.includes(doc.code));
@@ -2031,10 +2211,11 @@ export default function Dashboard() {
                                     {kycStatus.documents.map((doc: KYCDocumentItem) => {
                                         const docCode = doc.document_type.split('_').pop() || '';
                                         const docTypeInfo = [
+                                            { label: "Cancelled cheque", type: "BANK_PROOF", code: "CANCELLED_CHEQUE" },
                                             { label: "Aadhaar Card", type: "ADDRESS_PROOF", code: "AADHAAR" },
                                             { label: "PAN Card", type: "ID_PROOF", code: "PAN" },
                                             { label: "Bank Statement", type: "ADDRESS_PROOF", code: "BANK_STATEMENT" },
-                                            { label: "Passport", type: "ADDRESS_PROOF", code: "PASSPORT" },
+                                            { label: "Passport", type: "ID_PROOF", code: "PASSPORT" },
                                             { label: "Driving License", type: "ID_PROOF", code: "DRIVING_LICENSE" }
                                         ].find(d => doc.document_type.includes(d.code));
                                         
@@ -2043,7 +2224,7 @@ export default function Dashboard() {
                                                 <div className="flex items-center gap-3 flex-1">
                                                     <CheckCircle className="w-4 h-4 text-green-400" />
                                                     <div>
-                                                        <span className="text-green-400 text-sm font-medium block">{doc.document_type}</span>
+                                                        <span className="text-green-400 text-sm font-medium block">{docTypeInfo?.label ?? doc.document_type.replace(/_/g, " ")}</span>
                                                         <span className="text-xs text-gray-400">{doc.verification_status}</span>
                                                     </div>
                                                 </div>
@@ -2058,7 +2239,7 @@ export default function Dashboard() {
                                                         title="Reupload document"
                                                     >
                                                         <Upload className="w-3.5 h-3.5" />
-                                                        Reupload
+                                                        Replace file
                                                     </button>
                                                     <input
                                                         id={`file-reupload-${docCode}`}
@@ -2067,7 +2248,7 @@ export default function Dashboard() {
                                                         accept=".pdf,.jpg,.jpeg,.png"
                                                         onChange={(e) => {
                                                             const file = e.target.files?.[0];
-                                                            if (file && docTypeInfo) uploadDocument(applicationId, docTypeInfo.type, docTypeInfo.code, file, e.target);
+                                                            if (file && docTypeInfo) uploadDocument(applicationId, docTypeInfo.type, docTypeInfo.code, file, e.target, doc.id);
                                                         }}
                                                     />
                                                     {/* Delete Button */}
@@ -2093,10 +2274,10 @@ export default function Dashboard() {
 
                         {kycStatus && kycStatus.can_proceed_to_bank && (
                             <button
-                                onClick={() => setKycStep(2)}
+                                onClick={() => setKycStep(canReview ? 3 : 2)}
                                 className="w-full mt-4 py-3 bg-gradient-to-r from-teal-500 to-green-500 rounded-xl text-white font-semibold hover:from-teal-600 hover:to-green-600 transition-all"
                             >
-                                Continue to Bank Details → (Required documents uploaded)
+                                {canReview ? "Continue →" : "Continue to bank details →"}
                             </button>
                         )}
                         {kycStatus && !kycStatus.can_proceed_to_bank && (
@@ -2108,37 +2289,71 @@ export default function Dashboard() {
                 )}
 
                 {/* Step 2: Bank Details */}
-                {kycStep === 2 && (
+                {kycStep === 2 && !bankUnavailable && (
                     <div className="space-y-4">
                         <h4 className="text-lg font-semibold text-white flex items-center gap-2">
                             <CreditCard className="w-5 h-5 text-teal-400" />
-                            Step 2: Bank Account for Disbursement
+                            Bank Account for Disbursement
                         </h4>
+                        <div className="space-y-2 rounded-xl bg-slate-800 p-4 text-sm text-slate-200">
+                            <strong>Proof of account ownership</strong>
+                            <p>Use the statement from Documents if it shows your name, account number and IFSC. Otherwise upload a cancelled cheque showing all three. Changes may require resubmission.</p>
+                            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-600 bg-slate-900 p-4">
+                              <div>
+                                <p className="font-semibold text-white">Cancelled cheque</p>
+                                {cheque && <p className="text-teal-200">Uploaded {new Date(cheque.uploaded_at).toLocaleDateString("en-IN")} · {cheque.verification_status === "VERIFIED" ? "Verified" : cheque.verification_status === "REJECTED" ? "Correction needed" : "Awaiting verification"}</p>}
+                                <p className="text-xs text-slate-400">PDF, JPG or PNG up to 5 MB</p>
+                              </div>
+                              <div className="flex flex-wrap gap-2">
+                              <label className="cursor-pointer rounded-lg bg-teal-300 px-4 py-2 font-semibold text-slate-950 focus-within:ring-2">
+                                {cheque ? "Replace file" : "Upload cancelled cheque"}
+                                <input type="file" accept="application/pdf,image/jpeg,image/png" className="sr-only"
+                                    onChange={e => {
+                                        const file = e.target.files?.[0];
+                                        if (file) uploadDocument(applicationId, "BANK_PROOF", "CANCELLED_CHEQUE", file, e.target, cheque?.id);
+                                    }} />
+                              </label>
+                              {cheque && <button type="button" className="rounded-lg border border-rose-400/50 px-4 py-2 text-rose-200"
+                                onClick={() => { if (confirm("Remove the cancelled cheque from this application? You may need to submit proof again.")) void deleteDocument(applicationId, cheque.id); }}>
+                                Remove file
+                              </button>}
+                              </div>
+                            </div>
+                            {savedBankDetails?.verification_status === "REJECTED" &&
+                                <p role="alert" className="text-amber-200">{savedBankDetails.verification_reason} Correct the proof or account details, save again and resubmit.</p>}
+                        </div>
                         {savedBankDetails && (
-                            <div className={`p-4 rounded-xl border ${savedBankDetails.requires_reentry ? 'bg-yellow-900/20 border-yellow-500/40' : savedBankDetails.is_verified ? 'bg-green-900/20 border-green-500/30' : 'bg-red-900/20 border-red-500/30'}`}>
+                            <div className={`p-4 rounded-xl border ${savedBankDetails.requires_reentry ? 'bg-yellow-900/20 border-yellow-500/40' : savedBankDetails.is_verified ? 'bg-green-900/20 border-green-500/30' : 'bg-amber-900/20 border-amber-500/30'}`}>
                                 <div className="flex items-center justify-between gap-4">
                                     <div>
                                         <p className="text-sm text-gray-300">
                                             Saved Account: <span className="font-mono text-white">{savedBankDetails.account_number_masked}</span> ({savedBankDetails.bank_name} · {savedBankDetails.ifsc_code})
                                         </p>
-                                        {savedBankDetails.verification_ref && (
-                                            <p className="text-xs text-gray-400 mt-1">Ref: {savedBankDetails.verification_ref}</p>
-                                        )}
                                     </div>
-                                    <span className={`px-2.5 py-1 rounded-full text-xs font-semibold ${savedBankDetails.requires_reentry ? 'bg-yellow-500/20 text-yellow-300' : savedBankDetails.is_verified ? 'bg-green-500/20 text-green-300' : 'bg-red-500/20 text-red-300'}`}>
-                                        {savedBankDetails.requires_reentry ? 'Re-entry Required' : savedBankDetails.is_verified ? 'Verified' : 'Unverified'}
+                                    <span className={`px-2.5 py-1 rounded-full text-xs font-semibold ${savedBankDetails.requires_reentry ? 'bg-yellow-500/20 text-yellow-300' : savedBankDetails.is_verified ? 'bg-green-500/20 text-green-300' : 'bg-amber-500/20 text-amber-300'}`}>
+                                        {savedBankDetails.verification_status === 'REJECTED' ? 'Correction required' : savedBankDetails.requires_reentry ? 'Re-entry required' : savedBankDetails.is_verified ? 'Verified' : !savedBankDetails.proof_document_id ? 'Proof required' : kycStatus?.review_submitted ? 'Verification pending' : 'Saved'}
                                     </span>
                                 </div>
                                 {savedBankDetails.requires_reentry && (
                                     <p className="text-xs text-yellow-300 mt-2">
-                                        Please re-enter your bank account number below so it can be securely encrypted and verified for disbursement.
+                                        Re-enter the account details below exactly as shown on the proof.
                                     </p>
                                 )}
                             </div>
                         )}
+                        {savedAccount && !editingBank ? (
+                            <div className="flex flex-wrap items-center justify-between gap-3">
+                                <button type="button" className="rounded-lg border border-slate-600 px-4 py-2 text-teal-200"
+                                    onClick={() => { setEditingBank(true); setKycSuccess(""); }}>Change bank account</button>
+                                {canReview && <button type="button" className="rounded-lg bg-teal-300 px-5 py-3 font-semibold text-slate-950"
+                                    onClick={() => setKycStep(3)}>Continue to loan agreement &rarr;</button>}
+                            </div>
+                        ) : <>
+                        {editingBank && savedAccount && <button type="button" className="text-teal-200"
+                            onClick={() => { setEditingBank(false); setBankForm(EMPTY_BANK_FORM); setKycError(""); }}>Cancel changes</button>}
                         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                             {([
-                                ['account_holder_name', 'Account Holder Name', 'As per bank records', (v: string) => v],
+                                ['account_holder_name', 'Account holder name', 'As printed on your bank proof', (v: string) => v],
                                 ['bank_name', 'Bank Name', 'e.g., State Bank of India', (v: string) => v],
                                 ['account_number', 'Account Number', '9-18 digit account number', (v: string) => v.replace(/\D/g, '')],
                                 ['confirm_account_number', 'Confirm Account Number', 'Re-enter account number', (v: string) => v.replace(/\D/g, '')],
@@ -2166,13 +2381,61 @@ export default function Dashboard() {
                             onClick={() => submitBankDetails(applicationId)}
                             className="w-full mt-4 py-3 bg-gradient-to-r from-teal-500 to-green-500 rounded-xl text-white font-semibold"
                         >
-                            Submit Bank Details →
+                            Save Bank Details →
                         </button>
+                        </>}
                     </div>
                 )}
 
                 {/* Step 3: Agreement - RBI-Governor Grade Design */}
-                {kycStep === 3 && (
+                {kycStep === 3 && kycStatus && (kycStatus.collecting || kycStatus.awaiting_sanction) && (
+                    <section className="space-y-4 rounded-2xl border border-teal-400/25 bg-slate-900 p-5 text-slate-200">
+                        <h4 className="text-xl font-semibold text-white">Loan agreement</h4>
+                        {kycStatus.review_submitted && <p className="text-sm text-slate-300">
+                            Documents sent for review{kycStatus.review_sent_at && " on " + new Date(kycStatus.review_sent_at).toLocaleString("en-IN", {
+                                timeZone: "Asia/Kolkata", dateStyle: "medium", timeStyle: "short"
+                            }) + " IST"}. Your agreement is still unsigned.
+                        </p>}
+                        <p className={savedBankDetails?.is_verified ? "text-green-300" : "text-amber-200"}>
+                            {savedBankDetails?.is_verified ? "Bank account verified" :
+                                savedBankDetails?.verification_status === "REJECTED" ? "Bank correction required" :
+                                !savedBankDetails ? "Bank details unavailable" :
+                                !savedBankDetails.proof_document_id ? "Bank proof required" :
+                                kycStatus.review_submitted ? "Bank verification pending" : "Bank details saved"}
+                            {savedBankDetails && <> · {savedBankDetails.account_number_masked}</>}
+                            {savedBankDetails?.proof_document_id && (savedBankDetails.proof_type?.includes("CHEQUE") ? " · Cancelled cheque" : " · Bank statement")}
+                        </p>
+                        {kycStatus.collecting && !kycStatus.review_submitted && <button className="underline text-teal-200" onClick={() => setKycStep(2)}>Change account or proof</button>}
+                        {kycStatus.collecting && !kycStatus.review_submitted ? <>
+                            {kycStatus.review_missing.length ? <>
+                                <p>Finish these items before submitting your application.</p>
+                                <ul className="space-y-3">{kycStatus.review_missing.map((item,i) => {
+                                    const participant = /consent and evidence/i.test(item);
+                                    const section = participant ? evidenceSections[1] :
+                                        /^purpose/i.test(item) ? evidenceSections[0] : evidenceSections[2];
+                                    return <li key={i} className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-400/30 bg-amber-400/5 p-4">
+                                        <div className="max-w-lg">
+                                            <p className="font-semibold text-amber-200">{item.replace(/Co applicant/i, "Co-applicant")}</p>
+                                            {participant && <p className="mt-1 text-sm text-slate-200">Check the invitation and required documents. Return here when the participant has accepted and uploaded their proof.</p>}
+                                        </div>
+                                        <button type="button" className="rounded-lg bg-teal-300 px-4 py-2 font-semibold text-slate-950" onClick={() => setAssessmentPage(section)}>Go to {section} &rarr;</button>
+                                    </li>;
+                                })}</ul>
+                            </> : null}
+                        </> : null}
+                        {assessmentPage === "KYC & bank" &&
+                            <LoanCentre key={applicationId} id={applicationId} request={authFetch} draft
+                                submitDraft={kycStatus.collecting && !kycStatus.review_submitted &&
+                                    !kycStatus.review_missing.length && canReview && !bankUnavailable
+                                    ? async () => { await submitForReview(applicationId); } : undefined}/>}
+                        {(kycStatus.review_submitted || !kycStatus.collecting) && <>
+                            <p>Track your application in My Loans. We will notify you if you need to update a document, visit a branch or sign your agreement.</p>
+                            <button type="button" className="rounded-xl bg-teal-300 px-5 py-3 font-semibold text-slate-950"
+                                onClick={() => { setRecordTab("Application"); setAssessmentPage("Records"); }}>Track application</button>
+                        </>}
+                    </section>
+                )}
+                {kycStep === 3 && kycStatus && !kycStatus.collecting && !kycStatus.awaiting_sanction && (
                     <div className="space-y-6">
                         {/* Success Message */}
                         {kycSuccess && (
@@ -2204,18 +2467,27 @@ export default function Dashboard() {
                             </div>
                         </div>
 
-                        {!agreement && (
+                        {kycStatus.offer_required && <OfferPanel key={kycStatus.offer_version} applicationId={applicationId} mode="customer" token={getToken() ?? ""} onChanged={() => void fetchKycStatus(applicationId)} />}
+                        {kycStatus.offer_required && kycStatus.offer_accepted && !!kycStatus.signing_blockers?.length && (
+                            <section role="status" className="rounded-xl bg-slate-800 p-5">
+                                <h5 className="font-semibold text-white">Waiting for participant signatures</h5>
+                                <ul className="mt-2 space-y-1 text-sm text-amber-200">
+                                    {kycStatus.signing_blockers.map(item => <li key={item}>{item}</li>)}
+                                </ul>
+                            </section>
+                        )}
+                        {!agreement && (!kycStatus.offer_required || (kycStatus.offer_accepted && !kycStatus.signing_blockers?.length)) && (
                             <div className="text-center py-12 bg-gray-800/50 rounded-2xl border border-dashed border-white/10">
                                 <div className="w-16 h-16 bg-teal-900/30 rounded-full flex items-center justify-center mx-auto mb-4 animate-pulse">
                                     <FileText className="w-8 h-8 text-teal-400" />
                                 </div>
                                 <h5 className="text-white font-semibold mb-2">Agreement review</h5>
-                                <p className="text-gray-400 text-sm mb-6 max-w-xs mx-auto">Check availability after document verification and final officer approval.</p>
+                                <p className="text-gray-400 text-sm mb-6 max-w-xs mx-auto">Open the agreement to check the loan terms and signing requirements.</p>
                                 <button
                                     onClick={() => fetchAgreement(applicationId)}
                                     className="px-8 py-3 bg-teal-500 hover:bg-teal-400 text-white rounded-xl font-bold transition-all shadow-lg shadow-teal-500/20"
                                 >
-                                    Proceed to Review Agreement
+                                    Review loan agreement
                                 </button>
                             </div>
                         )}
@@ -2547,7 +2819,7 @@ export default function Dashboard() {
                                     <CheckCircle className="w-10 h-10 text-white" />
                                 </div>
                                 <h4 className="text-2xl font-bold text-white">Almost There!</h4>
-                                <p className="text-gray-400">Complete any separate signatures and wait for officer verification before requesting payout.</p>
+                                <p className="text-gray-400">Complete any remaining signatures. You can request payout once verification is complete.</p>
 
                                 {/* Checklist */}
                                 <div className="bg-gray-800/50 border border-gray-700 rounded-xl p-6 text-left">
@@ -2572,16 +2844,12 @@ export default function Dashboard() {
                                     </div>
                                 </div>
 
-                                <button
-                                    onClick={() => fetchKycStatus(applicationId)}
-                                    className="w-full px-8 py-4 bg-gradient-to-r from-green-500 to-teal-500 hover:from-green-600 hover:to-teal-600 rounded-xl text-white font-bold text-lg transition-all shadow-lg"
-                                >
-                                    Refresh verification status
-                                </button>
+
                             </div>
                         )}
                     </div>
                 )}
+
             </div>
         );
     };
@@ -2590,11 +2858,11 @@ export default function Dashboard() {
 
     // REPAYMENTS SECTION
     const renderRepaymentsSection = () => {
-        const totalPaidEmis = repayments.length - unpaidRepayments.length;
+        const totalPaidEmis = repayments.filter(r => r.payment_status === "PAID").length;
         const nextEmiAmount = nextDueEmi?.emi_amount ?? 0;
         const payableAmount = paymentResult?.amount ?? paymentTarget?.emi_amount ?? nextEmiAmount;
         const loanForRate = (nextDueEmi && loanApplications.find(l => l.id === nextDueEmi.application_id))
-            || loanApplications.find(l => l.status === 'APPROVED' || l.status === 'DISBURSED');
+            || activeLoan;
         const interestRate = loanForRate?.interest_rate;
 
         return (
@@ -2666,323 +2934,44 @@ export default function Dashboard() {
                                 </table>
                             </div>
 
-                            <button
-                                onClick={handlePayNow}
-                                disabled={!nextDueEmi}
-                                className="w-full mt-6 py-3 bg-teal-500 hover:bg-teal-600 disabled:opacity-50 disabled:cursor-not-allowed rounded-xl text-white font-semibold transition"
-                            >
-                                Pay Now
-                            </button>
+                            {nextDueEmi?.simulation_enabled && (
+                                <button onClick={handlePayNow} className="mt-6 w-full rounded-xl bg-teal-300 py-3 font-semibold text-slate-950">
+                                    Simulate instalment payment
+                                </button>
+                            )}
                         </>
                     )}
                 </div>
-
-                {/* PAYMENT GATEWAY MODAL */}
-                {showPaymentGateway && (
-                    <div className="fixed inset-0 bg-black/80 backdrop-blur-sm flex items-center justify-center z-50 p-4">
-                        <div className="bg-gray-900 rounded-2xl border border-gray-700 max-w-2xl w-full max-h-[90vh] overflow-y-auto">
-                            {/* Header */}
-                            <div className="p-6 border-b border-gray-700 flex items-center justify-between sticky top-0 bg-gray-900">
-                                <div>
-                                    <h2 className="text-2xl font-bold text-white">Secure Payment Gateway</h2>
-                                    <p className="text-gray-400 text-sm">Amount: {formatCurrency(payableAmount)}</p>
-                                </div>
-                                <button onClick={closePaymentGateway} className="text-gray-400 hover:text-white">
-                                    <X className="w-6 h-6" />
+                {Array.from(new Set(repayments.filter(r => r.sandbox_servicing).map(r => r.application_id))).map(id => (
+                    <div key={id} className="space-y-4">
+                        {stages.get(id) !== 'CLOSED' && <Mandates key={repayments.find(r => r.application_id === id && r.payment_status !== 'PAID')?.id} applicationId={id} />}
+                        <Prepayment applicationId={id} onChanged={() => {
+                            void fetchRepayments(true);
+                            void fetchLoanApplications(true);
+                        }} />
+                    </div>
+                ))}
+                {showPaymentGateway && paymentTarget && (
+                    <div className="fixed inset-0 z-50 grid place-items-center bg-black/80 p-4">
+                        <section role="dialog" aria-modal="true" aria-label="Simulated payment" className="w-full max-w-md space-y-5 rounded-2xl border border-slate-700 bg-slate-900 p-6 text-slate-100">
+                            <h3 className="text-xl font-semibold">Simulated instalment payment</h3>
+                            <p className="text-sm text-slate-300">This updates the demo repayment schedule. No money is transferred.</p>
+                            <p>EMI {paymentTarget.emi_number} · {formatCurrency(payableAmount)}</p>
+                            {paymentStep === "success" ? <p role="status">Recorded · {paymentResult?.reference}</p> : <>
+                                <label className="block">Simulated method
+                                    <select value={paymentMethod || ""} disabled={paymentStep === "processing"} onChange={e => setPaymentMethod(e.target.value as PaymentMethod)}
+                                        className="mt-2 block w-full rounded-lg border border-slate-600 bg-slate-950 p-3">
+                                        <option value="">Choose method</option><option value="upi">UPI</option>
+                                        <option value="card">Card</option><option value="netbanking">Net banking</option><option value="wallet">Wallet</option>
+                                    </select>
+                                </label>
+                                <button disabled={!paymentMethod || paymentStep === "processing" || paymentTarget.id !== nextDueEmi?.id}
+                                    onClick={processPayment} className="rounded-lg bg-teal-300 px-4 py-2 font-semibold text-slate-950 disabled:opacity-50">
+                                    {paymentStep === "processing" ? "Recording…" : "Confirm simulation"}
                                 </button>
-                            </div>
-
-                            <div className="p-6">
-                                {/* STEP 1: SELECT PAYMENT METHOD */}
-                                {paymentStep === 'method' && (
-                                    <div className="space-y-4">
-                                        <h3 className="text-lg font-semibold text-white mb-4">Choose Payment Method</h3>
-                                        {([
-                                            ['card', 'Credit / Debit Card', 'Visa, Mastercard, RuPay, Amex', 'from-blue-500 to-purple-600', <CreditCard className="w-6 h-6 text-white" />],
-                                            ['upi', 'UPI', 'Google Pay, PhonePe, Paytm, BHIM', 'from-orange-500 to-red-600',
-                                                <svg className="w-6 h-6 text-white" fill="currentColor" viewBox="0 0 24 24"><path d="M12 2L2 7v10c0 5.55 3.84 10.74 9 12 5.16-1.26 9-6.45 9-12V7l-10-5z" /></svg>],
-                                            ['netbanking', 'Net Banking', 'All major banks supported', 'from-green-500 to-teal-600', <Wallet className="w-6 h-6 text-white" />],
-                                            ['wallet', 'Digital Wallets', 'Paytm, Amazon Pay, PhonePe', 'from-pink-500 to-rose-600', <Sparkles className="w-6 h-6 text-white" />],
-                                        ] as const).map(([method, title, subtitle, gradient, icon]) => (
-                                            <button
-                                                key={method}
-                                                onClick={() => handlePaymentMethodSelect(method)}
-                                                className="w-full p-4 bg-gray-800 hover:bg-gray-750 border border-gray-700 hover:border-teal-500 rounded-xl flex items-center gap-4 transition group"
-                                            >
-                                                <div className={`w-12 h-12 bg-gradient-to-br ${gradient} rounded-lg flex items-center justify-center`}>
-                                                    {icon}
-                                                </div>
-                                                <div className="flex-1 text-left">
-                                                    <p className="text-white font-semibold">{title}</p>
-                                                    <p className="text-gray-400 text-sm">{subtitle}</p>
-                                                </div>
-                                                <ChevronRight className="w-5 h-5 text-gray-400 group-hover:text-teal-400" />
-                                            </button>
-                                        ))}
-                                    </div>
-                                )}
-
-                                {/* STEP 2: PAYMENT DETAILS */}
-                                {paymentStep === 'details' && paymentMethod === 'card' && (
-                                    <div className="space-y-4">
-                                        <button onClick={() => setPaymentStep('method')} className="text-teal-400 hover:text-teal-300 flex items-center gap-1 text-sm mb-4">
-                                            ← Back to payment methods
-                                        </button>
-                                        <h3 className="text-lg font-semibold text-white mb-4">Enter Card Details</h3>
-
-                                        <div className="space-y-4">
-                                            {(() => {
-                                                const label = "block text-sm font-medium text-gray-300 mb-2";
-                                                const input = "w-full px-4 py-3 bg-gray-800 border border-gray-700 rounded-xl text-white focus:outline-none focus:border-teal-500";
-                                                const field = (key: keyof typeof paymentData, text: string, placeholder: string, maxLength?: number, type = "text") => (
-                                                    <TextField key={key} label={text} labelClass={label} className={input} type={type} placeholder={placeholder} maxLength={maxLength}
-                                                        value={paymentData[key]} onChange={(e) => setPaymentData({ ...paymentData, [key]: e.target.value })} />
-                                                );
-                                                return (
-                                                    <>
-                                                        {field('cardNumber', 'Card Number', '1234 5678 9012 3456', 19)}
-                                                        {field('cardName', 'Cardholder Name', 'JOHN DOE')}
-                                                        <div className="grid grid-cols-3 gap-4">
-                                                            {field('expiryMonth', 'Month', 'MM', 2)}
-                                                            {field('expiryYear', 'Year', 'YY', 2)}
-                                                            {field('cvv', 'CVV', '123', 3, 'password')}
-                                                        </div>
-                                                    </>
-                                                );
-                                            })()}
-                                            <button
-                                                onClick={processPayment}
-                                                className="w-full py-3 bg-teal-500 hover:bg-teal-600 rounded-xl text-white font-semibold transition mt-6"
-                                            >
-                                                Pay {formatCurrency(payableAmount)}
-                                            </button>
-                                        </div>
-                                    </div>
-                                )}
-
-                                {paymentStep === 'details' && paymentMethod === 'upi' && (
-                                    <div className="space-y-4">
-                                        <button onClick={() => setPaymentStep('method')} className="text-teal-400 hover:text-teal-300 flex items-center gap-1 text-sm mb-4">
-                                            ← Back to payment methods
-                                        </button>
-                                        <h3 className="text-lg font-semibold text-white mb-4">Enter UPI ID</h3>
-
-                                        <div className="space-y-4">
-                                            <div>
-                                                <label className="block text-sm font-medium text-gray-300 mb-2">UPI ID</label>
-                                                <input
-                                                    type="text"
-                                                    placeholder="yourname@paytm"
-                                                    value={paymentData.upiId}
-                                                    onChange={(e) => setPaymentData({ ...paymentData, upiId: e.target.value })}
-                                                    className="w-full px-4 py-3 bg-gray-800 border border-gray-700 rounded-xl text-white focus:outline-none focus:border-teal-500"
-                                                />
-                                                <p className="text-gray-400 text-xs mt-2">Enter your UPI ID (e.g., name@gpay, name@paytm)</p>
-                                            </div>
-                                            <div className="p-4 bg-blue-500/10 border border-blue-500/30 rounded-xl">
-                                                <p className="text-blue-400 text-sm">You will receive a payment request on your UPI app</p>
-                                            </div>
-                                            <button
-                                                onClick={processPayment}
-                                                className="w-full py-3 bg-teal-500 hover:bg-teal-600 rounded-xl text-white font-semibold transition"
-                                            >
-                                                Send Payment Request
-                                            </button>
-                                        </div>
-                                    </div>
-                                )}
-
-                                {paymentStep === 'details' && paymentMethod === 'netbanking' && (
-                                    <div className="space-y-4">
-                                        <button onClick={() => setPaymentStep('method')} className="text-teal-400 hover:text-teal-300 flex items-center gap-1 text-sm mb-4">
-                                            ← Back to payment methods
-                                        </button>
-
-                                        {netBankingStep === 'select' ? (
-                                            <>
-                                                <h3 className="text-lg font-semibold text-white mb-4">Select Your Bank</h3>
-                                                <div className="space-y-3">
-                                                    {[
-                                                        { name: 'State Bank of India', logo: '🏦' },
-                                                        { name: 'HDFC Bank', logo: '🏦' },
-                                                        { name: 'ICICI Bank', logo: '🏦' },
-                                                        { name: 'Axis Bank', logo: '🏦' },
-                                                        { name: 'Kotak Mahindra Bank', logo: '🏦' },
-                                                        { name: 'Punjab National Bank', logo: '🏦' },
-                                                        { name: 'Bank of Baroda', logo: '🏦' },
-                                                        { name: 'Canara Bank', logo: '🏦' }
-                                                    ].map((bank) => (
-                                                        <button
-                                                            key={bank.name}
-                                                            onClick={() => handleBankSelect(bank.name)}
-                                                            className="w-full p-4 bg-gray-800 hover:bg-gray-750 border border-gray-700 hover:border-teal-500 rounded-xl flex items-center gap-3 text-left transition group"
-                                                        >
-                                                            <div className="text-2xl">{bank.logo}</div>
-                                                            <div className="flex-1">
-                                                                <p className="text-white font-medium">{bank.name}</p>
-                                                                <p className="text-gray-400 text-xs">Retail & Corporate Banking</p>
-                                                            </div>
-                                                            <ChevronRight className="w-5 h-5 text-gray-400 group-hover:text-teal-400" />
-                                                        </button>
-                                                    ))}
-                                                </div>
-                                            </>
-                                        ) : (
-                                            <>
-                                                <button
-                                                    onClick={() => setNetBankingStep('select')}
-                                                    className="text-teal-400 hover:text-teal-300 flex items-center gap-1 text-sm mb-4"
-                                                >
-                                                    ← Change Bank
-                                                </button>
-                                                <div className="p-4 bg-gradient-to-r from-blue-900/30 to-purple-900/30 border border-blue-700/50 rounded-xl mb-4">
-                                                    <div className="flex items-center gap-3 mb-2">
-                                                        <div className="text-2xl">🏦</div>
-                                                        <div>
-                                                            <p className="text-white font-semibold">{paymentData.bankName}</p>
-                                                            <p className="text-gray-400 text-xs">Internet Banking Login</p>
-                                                        </div>
-                                                    </div>
-                                                </div>
-
-                                                <h3 className="text-lg font-semibold text-white mb-4">Login to Complete Payment</h3>
-
-                                                <div className="space-y-4">
-                                                    <div>
-                                                        <label className="block text-sm font-medium text-gray-300 mb-2">User ID / Customer ID</label>
-                                                        <input
-                                                            type="text"
-                                                            placeholder="Enter your User ID"
-                                                            value={paymentData.bankUserId}
-                                                            onChange={(e) => setPaymentData({ ...paymentData, bankUserId: e.target.value })}
-                                                            className="w-full px-4 py-3 bg-gray-800 border border-gray-700 rounded-xl text-white focus:outline-none focus:border-teal-500"
-                                                        />
-                                                    </div>
-                                                    <div>
-                                                        <label className="block text-sm font-medium text-gray-300 mb-2">Password / IPIN</label>
-                                                        <input
-                                                            type="password"
-                                                            placeholder="Enter your password"
-                                                            value={paymentData.bankPassword}
-                                                            onChange={(e) => setPaymentData({ ...paymentData, bankPassword: e.target.value })}
-                                                            className="w-full px-4 py-3 bg-gray-800 border border-gray-700 rounded-xl text-white focus:outline-none focus:border-teal-500"
-                                                        />
-                                                    </div>
-
-                                                    <div className="p-4 bg-yellow-500/10 border border-yellow-500/30 rounded-xl">
-                                                        <div className="flex gap-2">
-                                                            <AlertCircle className="w-5 h-5 text-yellow-400 flex-shrink-0 mt-0.5" />
-                                                            <div>
-                                                                <p className="text-yellow-400 text-sm font-medium mb-1">Security Notice</p>
-                                                                <p className="text-yellow-300/80 text-xs">
-                                                                    Your bank credentials are never stored or transmitted.
-                                                                </p>
-                                                            </div>
-                                                        </div>
-                                                    </div>
-
-                                                    <div className="p-3 bg-gray-800 rounded-xl border border-gray-700">
-                                                        <div className="flex justify-between text-sm mb-1">
-                                                            <span className="text-gray-400">Payment Amount</span>
-                                                            <span className="text-white font-semibold">{formatCurrency(payableAmount)}</span>
-                                                        </div>
-                                                        <div className="flex justify-between text-sm">
-                                                            <span className="text-gray-400">Payee</span>
-                                                            <span className="text-white">Secure Identity Hub</span>
-                                                        </div>
-                                                    </div>
-
-                                                    <button
-                                                        onClick={processPayment}
-                                                        disabled={!paymentData.bankUserId || !paymentData.bankPassword}
-                                                        className="w-full py-3 bg-teal-500 hover:bg-teal-600 disabled:bg-gray-700 disabled:cursor-not-allowed rounded-xl text-white font-semibold transition"
-                                                    >
-                                                        Proceed to Pay
-                                                    </button>
-
-                                                    <div className="flex items-center justify-center gap-2 text-xs text-gray-500">
-                                                        <Shield className="w-3 h-3" />
-                                                        <span>Protected by 2048-bit encryption</span>
-                                                    </div>
-                                                </div>
-                                            </>
-                                        )}
-                                    </div>
-                                )}
-
-                                {paymentStep === 'details' && paymentMethod === 'wallet' && (
-                                    <div className="space-y-4">
-                                        <button onClick={() => setPaymentStep('method')} className="text-teal-400 hover:text-teal-300 flex items-center gap-1 text-sm mb-4">
-                                            ← Back to payment methods
-                                        </button>
-                                        <h3 className="text-lg font-semibold text-white mb-4">Select Digital Wallet</h3>
-
-                                        <div className="space-y-3">
-                                            {['Paytm Wallet', 'PhonePe Wallet', 'Amazon Pay', 'Mobikwik', 'Freecharge'].map((wallet) => (
-                                                <button
-                                                    key={wallet}
-                                                    onClick={() => {
-                                                        setPaymentData({ ...paymentData, walletType: wallet });
-                                                        processPayment();
-                                                    }}
-                                                    className="w-full p-3 bg-gray-800 hover:bg-gray-750 border border-gray-700 hover:border-teal-500 rounded-xl text-left text-white transition"
-                                                >
-                                                    {wallet}
-                                                </button>
-                                            ))}
-                                        </div>
-                                    </div>
-                                )}
-
-                                {/* STEP 3: PROCESSING */}
-                                {paymentStep === 'processing' && (
-                                    <div className="text-center py-12">
-                                        <div className="w-16 h-16 border-4 border-teal-500 border-t-transparent rounded-full animate-spin mx-auto mb-4"></div>
-                                        <h3 className="text-xl font-semibold text-white mb-2">Processing Payment...</h3>
-                                        <p className="text-gray-400">Please wait while we process your payment</p>
-                                    </div>
-                                )}
-
-                                {/* STEP 4: SUCCESS */}
-                                {paymentStep === 'success' && (
-                                    <div className="text-center py-12">
-                                        <div className="w-16 h-16 bg-green-500/20 rounded-full flex items-center justify-center mx-auto mb-4">
-                                            <CheckCircle className="w-10 h-10 text-green-400" />
-                                        </div>
-                                        <h3 className="text-2xl font-bold text-white mb-2">Payment Successful!</h3>
-                                        <p className="text-gray-400 mb-6">Transaction ID: {paymentResult?.reference}</p>
-                                        <div className="p-4 bg-gray-800 rounded-xl mb-6 text-left max-w-sm mx-auto">
-                                            <div className="flex justify-between mb-2">
-                                                <span className="text-gray-400">Amount Paid</span>
-                                                <span className="text-white font-semibold">{formatCurrency(payableAmount)}</span>
-                                            </div>
-                                            <div className="flex justify-between mb-2">
-                                                <span className="text-gray-400">Payment Method</span>
-                                                <span className="text-white">{paymentMethod?.toUpperCase()}</span>
-                                            </div>
-                                            <div className="flex justify-between">
-                                                <span className="text-gray-400">Date & Time</span>
-                                                <span className="text-white">{new Date().toLocaleString('en-IN')}</span>
-                                            </div>
-                                        </div>
-                                        <button
-                                            onClick={closePaymentGateway}
-                                            className="px-6 py-3 bg-teal-500 hover:bg-teal-600 rounded-xl text-white font-semibold transition"
-                                        >
-                                            Done
-                                        </button>
-                                    </div>
-                                )}
-                            </div>
-
-                            {/* Security Badge */}
-                            {paymentStep !== 'success' && (
-                                <div className="p-4 bg-gray-800 border-t border-gray-700 flex items-center justify-center gap-2">
-                                    <Shield className="w-4 h-4 text-green-400" />
-                                    <p className="text-sm text-gray-400">Secured by 256-bit SSL encryption</p>
-                                </div>
-                            )}
-                        </div>
+                            </>}
+                            <button disabled={paymentStep === "processing"} onClick={closePaymentGateway} className="block text-teal-300">Close</button>
+                        </section>
                     </div>
                 )}
             </div>
@@ -2997,7 +2986,7 @@ export default function Dashboard() {
                 {userDocumentsLoading ? (
                     <p className="text-gray-400">Loading documents...</p>
                 ) : userDocuments.length === 0 ? (
-                    <p className="text-gray-400">No documents uploaded yet. Documents are uploaded during KYC for an approved application.</p>
+                    <p className="text-gray-400">No documents uploaded yet. Open your loan in My Loans and choose KYC & bank to upload documents.</p>
                 ) : (
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                         {userDocuments.map((doc) => (
@@ -3403,13 +3392,7 @@ export default function Dashboard() {
                     <h3 className="text-xl font-semibold text-white">Notifications</h3>
                     <p className="text-gray-400 text-sm">Stay updated with your loan status and alerts</p>
                 </div>
-                <button
-                    onClick={() => fetchNotifications()}
-                    className="p-2 bg-gray-800 rounded-lg text-gray-400 hover:text-white hover:bg-gray-700 transition-colors"
-                    title="Refresh Notifications"
-                >
-                    <RefreshCw className={`w-5 h-5 ${notificationsLoading ? 'animate-spin' : ''}`} />
-                </button>
+
             </div>
 
             <div className="space-y-4">
@@ -3652,7 +3635,8 @@ export default function Dashboard() {
         }
     };
 
-    const activeNavItem = navItems.find(item => item.key === activeSection);
+    const highlightedSection = activeSection === "apply" && advisorResult ? "loans" : activeSection;
+    const activeNavItem = navItems.find(item => item.key === highlightedSection);
 
     return (
         <main className="relative min-h-screen bg-gray-900">
@@ -3688,9 +3672,9 @@ export default function Dashboard() {
                     {/* Navigation */}
                     <nav className="flex-1 py-4 overflow-y-auto">
                         <ul className="space-y-1 px-3">
-                            {navItems.map((item) => {
+                            {navItems.filter(item => item.key !== "repayments" || hasPayout).map((item) => {
                                 const Icon = item.icon;
-                                const isActive = activeSection === item.key;
+                                const isActive = highlightedSection === item.key;
                                 return (
                                     <li key={item.key}>
                                         <button
@@ -3783,6 +3767,19 @@ export default function Dashboard() {
                                     }`}>
                                     {profileData.user.accountStatus === 'kyc_verified' ? '✓ Verified' : '⏳ Pending'}
                                 </span>
+                                <button
+                                    type="button"
+                                    onClick={() => { setActiveSection('security'); setSecuritySubSection('account'); }}
+                                    aria-label={`Open ${profileData.user.fullName} profile`}
+                                    className="flex items-center gap-2 rounded-full border border-white/10 bg-white/5 px-2 py-1.5 hover:bg-white/10 transition-colors"
+                                >
+                                    <span className="flex h-8 w-8 items-center justify-center rounded-full bg-teal-500/20 text-xs font-semibold text-teal-300">
+                                        {profileData.user.fullName.split(' ').map(n => n[0]).join('').slice(0, 2)}
+                                    </span>
+                                    <span className="max-w-[9rem] truncate text-sm font-medium text-white">
+                                        {profileData.user.fullName.split(' ')[0]}
+                                    </span>
+                                </button>
                             </div>
                         </div>
                     </header>
@@ -3804,140 +3801,6 @@ export default function Dashboard() {
                 </div>
             </div>
 
-            {/* Application Details Modal */}
-            {showApplicationModal && viewingApplication && (
-                <div role="dialog" aria-modal="true" aria-label="Application details" className="fixed inset-0 bg-black/80 backdrop-blur-sm z-[100] flex items-center justify-center p-4">
-                    <div className="bg-gray-900 rounded-2xl border border-white/10 max-w-2xl w-full max-h-[90vh] overflow-auto">
-                        <div className="sticky top-0 bg-gray-900 border-b border-white/10 p-6 flex items-center justify-between">
-                            <h2 className="text-2xl font-bold text-white">Application Details</h2>
-                            <button
-                                onClick={() => {
-                                    setShowApplicationModal(false);
-                                    setViewingId(null);
-                                }}
-                                className="p-2 hover:bg-white/10 rounded-lg transition"
-                            >
-                                <X className="w-5 h-5 text-gray-400" />
-                            </button>
-                        </div>
-                        
-                        <div className="p-6 space-y-6">
-                            {/* Tracking ID - Prominent Display */}
-                            <div className="p-5 bg-gradient-to-r from-teal-900/40 to-blue-900/40 rounded-xl border-2 border-teal-500/30">
-                                <div className="flex items-center justify-between">
-                                    <div className="flex-1">
-                                        <div className="text-xs text-gray-400 mb-1 uppercase tracking-wider">Tracking ID</div>
-                                        <div className="text-3xl font-bold font-mono text-teal-400 tracking-wider">
-                                            {viewingApplication.tracking_id || viewingApplication.id.substring(0, 8).toUpperCase()}
-                                        </div>
-                                        <div className="text-xs text-gray-500 mt-1">Use this ID for all communications</div>
-                                    </div>
-                                    <button
-                                        onClick={() => {
-                                            const trackingId = viewingApplication.tracking_id || viewingApplication.id.substring(0, 8).toUpperCase();
-                                            navigator.clipboard.writeText(trackingId);
-                                            alert('Tracking ID copied to clipboard!');
-                                        }}
-                                        className="px-4 py-2 bg-teal-500/20 hover:bg-teal-500/30 text-teal-400 rounded-lg transition flex items-center gap-2"
-                                        title="Copy Tracking ID"
-                                    >
-                                        <FileText className="w-4 h-4" />
-                                        Copy
-                                    </button>
-                                </div>
-                            </div>
-
-                            {/* Status Banner */}
-                            <div className={`p-4 rounded-xl border-2 ${
-                                viewingApplication.decision === 'APPROVED' ? 'bg-green-500/10 border-green-500/30' :
-                                viewingApplication.decision === 'REJECTED' ? 'bg-red-500/10 border-red-500/30' :
-                                'bg-yellow-500/10 border-yellow-500/30'
-                            }`}>
-                                <div className="text-sm text-gray-400 mb-2">Status</div>
-                                <div className={`text-2xl font-bold ${
-                                    viewingApplication.decision === 'APPROVED' ? 'text-green-400' :
-                                    viewingApplication.decision === 'REJECTED' ? 'text-red-400' :
-                                    'text-yellow-400'
-                                }`}>
-                                    {statusLabel(viewingApplication.lifecycle_status || viewingApplication.decision)}
-                                </div>
-                            </div>
-
-                            {/* Loan Details Grid */}
-                            <div className="grid grid-cols-2 gap-4">
-                                <div className="p-4 bg-gray-800/50 rounded-xl border border-white/5">
-                                    <div className="text-sm text-gray-400 mb-1">Loan Amount</div>
-                                    <div className="text-xl font-bold text-white">{formatCurrency(viewingApplication.loan_amount)}</div>
-                                </div>
-
-                                <div className="p-4 bg-gray-800/50 rounded-xl border border-white/5">
-                                    <div className="text-sm text-gray-400 mb-1">Purpose</div>
-                                    <div className="text-xl font-bold text-white">{purposeLabel(viewingApplication.loan_purpose)}</div>
-                                </div>
-
-                                <div className="p-4 bg-gray-800/50 rounded-xl border border-white/5">
-                                        <div className="text-sm text-gray-400 mb-1">Applied On</div>
-                                    <div className="text-xl font-bold text-white">
-                                        {new Date(viewingApplication.created_at).toLocaleDateString("en-IN",{day:"numeric",month:"short",year:"numeric"})}
-                                    </div>
-                                </div>
-                            </div>
-
-                            {/* KYC Status */}
-                            {viewingApplication.decision === "APPROVED" && viewingApplication.kyc_status && (
-                                <div className="p-4 bg-gray-800/50 rounded-xl border border-white/5">
-                                    <div className="text-sm text-gray-400 mb-2">KYC Status</div>
-                                    <span className={`px-3 py-1 rounded-full text-sm font-medium ${kycBadge(viewingApplication.kyc_status)}`}>
-                                        {kycLabel(viewingApplication.kyc_status)}
-                                    </span>
-                                </div>
-                            )}
-
-                            <LoanCentre key={"LoanCentre:" + viewingApplication.id} request={authFetch} id={viewingApplication.id} managed={!!viewingApplication.underwriting}/>
-                            {!viewingApplication.underwriting && viewingApplication.joint_requested && <JointReview key={"JointReview:" + viewingApplication.id} request={authFetch} applicationId={viewingApplication.id} />}
-                            {viewingApplication.lifecycle_status === "DOCUMENTS_REQUIRED" &&
-                                <button className="text-teal-300" onClick={() => {
-                                    setViewingId(null);
-                                    setShowApplicationModal(false);
-                                    handleSectionChange("notifications");
-                                }}>Check document requests →</button>}
-                            <ApplicationAnalysis key={"ApplicationAnalysis:" + viewingApplication.id} id={viewingApplication.id} request={authFetch} download={downloadBlob}/>
-
-                            {/* Lifecycle timeline, loaded when the modal opens */}
-                            <LifecycleTimeline
-                                applicationId={viewingApplication.id}
-                                currentStatus={viewingApplication.lifecycle_status}
-                                revision={revision}
-                                request={requestApplicationTimeline}
-                            />
-
-                            {/* Actions */}
-                            <div className="flex gap-3 pt-4 border-t border-white/10">
-                                {viewingApplication.decision === 'APPROVED' && viewingApplication.kyc_status !== 'COMPLETED' && (
-                                    <button
-                                        onClick={() => {
-                                            setShowApplicationModal(false);
-                                            openKycFor(viewingApplication.id);
-                                        }}
-                                        className="flex-1 px-4 py-3 bg-teal-500/20 hover:bg-teal-500/30 text-teal-400 rounded-lg font-medium transition"
-                                    >
-                                        Complete KYC
-                                    </button>
-                                )}
-                                <button
-                                    onClick={() => {
-                                        setShowApplicationModal(false);
-                                        setViewingId(null);
-                                    }}
-                                    className="flex-1 px-4 py-3 bg-gray-700 hover:bg-gray-600 text-white rounded-lg font-medium transition"
-                                >
-                                    Close
-                                </button>
-                            </div>
-                        </div>
-                    </div>
-                </div>
-            )}
         </main>
     );
 }

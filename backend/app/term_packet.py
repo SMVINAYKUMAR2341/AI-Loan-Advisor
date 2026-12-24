@@ -9,26 +9,71 @@ CONSENT = ("I accept the loan terms, financial schedule and applicable security 
            "its own execution. My signature does not sign for another party or authorise a debit.")
 
 
-def forms(name, reference, purpose, amount, rate, emi, months):
+def amount_words(amount):
+    from app.disbursement import money
+    small = "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen".split()
+    tens = "zero ten twenty thirty forty fifty sixty seventy eighty ninety".split()
+    def spell(n):
+        if n < 20:
+            return small[n]
+        if n < 100:
+            return tens[n//10] + (" " + small[n%10] if n%10 else "")
+        for unit, label in ((10000000, "crore"), (100000, "lakh"), (1000, "thousand"), (100, "hundred")):
+            if n >= unit:
+                q, r = divmod(n, unit)
+                return spell(q) + " " + label + (" " + spell(r) if r else "")
+    rupees, paise = divmod(int(money(amount)*100), 100)
+    return (spell(rupees) + (" rupee" if rupees == 1 else " rupees") +
+            ((" and " + spell(paise) + (" paisa" if paise == 1 else " paise")) if paise else "") +
+            " only").capitalize()
+
+
+def forms(name, reference, purpose, amount, rate, emi, months, bank=None):
     ref = f"Application {reference} | {name}"
-    sign = "Place ______________  Date ____________  Signature ____________________"
-    account = "Bank __________________ Branch ______________ IFSC ______________"
-    holder = "Holder __________________ Account reference _____________________"
+    lender = "LoanAdvisor Financial Services"
+    account = "Account details not supplied."
+    if bank:
+        def field(value):
+            return " ".join((value or "Unavailable").split())
+        account = (f"Bank: {field(bank.bank_name)} | IFSC: {field(bank.ifsc_code)}\
+"
+                   f"Holder: {field(bank.account_holder_name)} | {field(bank.account_type)} | "
+                   f"Account: {field(bank.account_number_masked)}")
     return [
-        ("Execution record", f"{ref}\nRecord the execution location, date and capacity. Check the sanction letter, KFS, security records and every agreed amendment before signing. Strike out unused fields and initial agreed changes. Retain a complete copy.\n\nLender representative ______________  Authority ref __________\n" + sign,
-         "Witness if required: name __________________ address __________________\n" + sign + "\nInterpreter if required: language __________ name __________\nI explained the terms in that language and answered questions.\n" + sign),
-        ("Demand promissory note", f"Separate instrument | Complete only where required\n{ref}\n\nOn demand, I promise to pay LoanAdvisor Financial Services INR {amount:,.2f} together with interest at {rate:g}% per annum under the identified facility, giving credit for all amounts already received against this debt.\nAmount in words ______________________________________________\n______________________________________________________________",
-         "Confirm the payee, amount in words, date, applicable stamp requirements and interest basis before execution. Do not execute an incomplete note.\nMaker ______________________  Note number ______________\n" + sign),
-        ("Note delivery and receipt", f"{ref}\nTo LoanAdvisor Financial Services\nI deliver the separately executed note for INR {amount:,.2f} in connection with this facility. Record the original in the custody register. Delivery creates no additional advance.\nNote number __________ dated __________ received at __________\nDelivered by _____________________\n" + sign,
-         "Receiving officer ______________ Receipt reference ______________\n" + sign + "\nA waiver of presentment is not included. Review any proposed waiver independently before agreeing to it."),
-        ("Standing instruction", f"{ref}\nTo the servicing branch | Recurring repayment request\n{account}\n{holder}\nI instruct the account bank to transfer the scheduled payment to the verified loan account on each monthly due date, subject to the limit below.\nLoan account _____________ Regular EMI INR {emi:,.2f}\nFirst date __________ Last date __________ Up to {months} payments\nMaximum per debit INR __________ Mandate ID __________",
-         "Check the adjusted last instalment and the end date. Stop on closure. Obtain confirmation of activation, amendment or cancellation. Maintain an alternative payment method until activation.\nAccount holder: " + sign + "\nBranch acceptance ____________________ Date __________"),
-        ("Debit authorisation", f"{ref}\nSeparate single debit request | Do not duplicate a scheduled debit.\n{account}\n{holder}\nI authorise one debit only for the purpose, payee and amount entered below.\nPurpose ________________________ Payee ______________________\nAmount INR ___________ Execution date __________ Expiry __________\nSupporting invoice / charge reference ________________________",
-         "Verify the charge against the disclosed schedule. Cancel an unused request through the account bank and obtain confirmation. Retain the transaction reference.\nAccount holder: " + sign + "\nBank verification ______________ Transaction ref ______________"),
-        ("Application and addenda", f"{ref}\nSanctioned purpose: {purpose}. Attach the accepted application and sanction letter. Match the approved amount, end use and beneficiary to the disbursement request.\nApplication version __________ Sanction ref __________ Date __________\nDisbursement recipient ______________ Verification ref __________\nEvidence of end use ___________________ Due date __________",
-         "For each amendment, identify the document and clause, prior term, replacement, cost impact and effective date. Attach the revised KFS and schedule if affected. No blank amendment is authorised.\nClause __________ Change ___________________ Effective __________\nBorrower _____________________ Lender _____________________"),
-        ("Complaints and servicing", f"{ref}\nObtain the lender's current contact details before execution.\nServicing office ______________________ Address __________________\nGrievance officer ____________________ Telephone ______________\nEmail _______________________ Escalation channel ______________\nKFS issue date __________ Valid through __________ Receipt __________",
-         "Identify the disputed entry, attach supporting records and ask for a written response. Escalate unresolved cases through the published grievance procedure. Verify any recovery representative with the lender before making payment.\nTicket __________ Lodged __________ Response due __________\nOutcome __________________________ Follow-up ______________"),
+        ("Execution record", f"{ref}\
+Borrower: {name}\
+Lender: {lender}\
+See section 21 for the signatures and signing times. Check the sanction letter, KFS, security records and amendments before signing.",
+         "Record the authorised representative, place and any required witness or interpreter at execution. Retain a complete copy."),
+        ("Demand promissory note", f"{ref}\
+Maker: {name}\
+On demand, I promise to pay {lender} INR {amount:,.2f} together with interest at {rate:g}% per annum under this facility, giving credit for all amounts already received.\
+Amount in words: {amount_words(amount)}.",
+         "Confirm the note number, date, payee and stamp requirements at separate execution. Do not execute an incomplete note."),
+        ("Note delivery and receipt", f"{ref}\
+To {lender}\
+Maker: {name} | Note amount: INR {amount:,.2f}\
+Delivery of the separately executed note creates no additional advance.",
+         "The receiving officer records the actual delivery location, date, note number and receipt when the original is received. No waiver of presentment is included."),
+        ("Standing instruction", f"{ref}\
+{account}\
+Regular EMI: INR {emi:,.2f} | Term: {months} months\
+Pay {lender} on monthly due dates under the separate mandate. Exclude instalments covered by a single debit.",
+         "Check the final instalment, debit limit and dates in the issued schedule and mandate. Confirm activation with the bank. Stop on closure or confirmed cancellation."),
+        ("Debit authorisation", f"{ref}\
+{account}\
+Payee: {lender}\
+Purpose: First instalment only, if separately authorised. Scheduled one month after payout. No repeat debit.",
+         "Confirm the exact first instalment amount and expiry in the separate mandate. The authority ends after the due date or earlier settlement. Retain the bank transaction reference."),
+        ("Application and addenda", f"{ref}\
+Loan purpose: {purpose} | Requested principal: INR {amount:,.2f}\
+Borrower: {name} | Lender: {lender}\
+Match the sanction letter, end-use evidence and beneficiary to the payout request.",
+         "For any amendment, record the clause, prior term, replacement, cost impact and effective date. Attach the revised KFS and schedule if affected. No blank amendment is authorised."),
+        ("Complaints and servicing", f"{ref}\
+Lender: {lender}\
+Use Support in the customer portal to raise a service request. Confirm the servicing office and grievance contact with the lender before execution.",
+         "Identify the disputed entry, attach supporting records and retain the ticket number and response. Escalate unresolved cases through the published grievance procedure."),
     ]
 
 
@@ -59,7 +104,7 @@ def entity_pages(purpose, case):
     return pages
 
 
-def packet(name, application, purpose, security, amount, rate, months, emi, fee, case):
+def packet(name, application, purpose, security, amount, rate, months, emi, fee, case, bank=None):
     name = " ".join(name.split())
     purpose = " ".join(purpose.split()) or "See sanction letter"
     financial, total = finance(amount, rate, months, emi, fee)
@@ -84,9 +129,9 @@ def packet(name, application, purpose, security, amount, rate, months, emi, fee,
     if purpose.upper() in PRODUCTS:
         proof = PRODUCTS[purpose.upper()][1]
         supporting.append(("End-use evidence", f"Purpose: {purpose}. Supporting evidence: {proof}. Confirm the amounts, dates and recipient against the approved request.",
-                           "Record the evidence reference and verification result. Keep the underlying files in the secure document record.\nReference ______________ Reviewed by ______________ Date __________"))
+                           "Record the evidence reference and verification result. Keep the underlying files in the secure document record.\nCheck the document reference and review status in the application record."))
     extra = (clauses() + financial + supporting + security_pages(case)
-             + forms(name, application, purpose, amount, rate, emi, months)
+             + forms(name, application, purpose, amount, rate, emi, months, bank)
              + entity_pages(purpose, case))
     for title, body, review in extra:
         main.append("\n\n".join(" ".join(part.replace(chr(12), " ").splitlines()) if idx == 0 else
@@ -95,11 +140,11 @@ def packet(name, application, purpose, security, amount, rate, months, emi, fee,
     return chr(12).join(main), total
 
 
-def current_packet(name, application, purpose, security, amount, rate, months, emi, fee, case):
+def current_packet(name, application, purpose, security, amount, rate, months, emi, fee, case, bank=None):
     """Freeze the same numbered headings for the portal and the version 4 PDF."""
     from app.services.loan_documents import HEADINGS
 
-    text, total = packet(name, application, purpose, security, amount, rate, months, emi, fee, case)
+    text, total = packet(name, application, purpose, security, amount, rate, months, emi, fee, case, bank)
     sections = text.split("\f")
     for i, title in enumerate(HEADINGS):
         sections[i] = title + "\n\n" + sections[i].split("\n\n", 1)[1]

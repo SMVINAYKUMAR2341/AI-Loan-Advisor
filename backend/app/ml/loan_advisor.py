@@ -744,12 +744,10 @@ class LoanAdvisor:
             annual_income
         )
         
-        # A joint request is not evidence of consent, identity or repayment capacity.
+        # A joint request does not lower the automated decision. It still creates
+        # participant verification tasks before agreement and disbursement.
         joint = bool(user_input.get("joint_requested") or (user_input.get("coapplicant_income") or 0) > 0)
-        if joint:
-            decision = "PENDING_REVIEW"
-            decision_reason = "Joint borrowing requested. Verify product eligibility, separate consent, income and debts for both borrowers."
-        elif manual:
+        if manual:
             decision = "PENDING_REVIEW"
             decision_reason = "This loan purpose requires manual assessment."
         elif self._raw_model_score is None:
@@ -760,6 +758,8 @@ class LoanAdvisor:
                 approval_probability, foir, credit_rating, loan_duration,
                 loan_amount / annual_income, profile,
             )
+            if joint and decision == "APPROVED":
+                decision_reason = "Application approved by the automated assessment. Complete separate co-applicant consent, identity, income and debt verification before agreement and disbursement."
 
         # 8. SHAP explanations (REAL from TreeExplainer)
         explanations = [] if manual else self._get_real_shap_explanations(profile)
@@ -779,10 +779,14 @@ class LoanAdvisor:
             "fallback_reason": self.fallback_reason,
             "explanation_method": self.explanation_method,
             "explanation_count": len(explanations),
+            "raw_class0_score": self._raw_model_score,
+            "score_validation": "unverified",
             "prediction_result": round(self._raw_model_score * 100, 1) if scored else None,
         }
-        logging.getLogger(__name__).info("Inference ms=%s version=%s fallback=%s",
-                                         metadata["inference_ms"], version, self.fallback_reason)
+        logging.getLogger(__name__).info("Inference ms=%s version=%s fallback=%s explanation=%s score_decile=%s",
+                                         metadata["inference_ms"], version, self.fallback_reason,
+                                         self.explanation_method,
+                                         min(9, int(self._raw_model_score * 10)) if scored else None)
         return {
             "inference_metadata": metadata,
             "application_date": application_date,
@@ -954,11 +958,17 @@ class LoanAdvisor:
         Uses TreeExplainer to compute actual feature importance.
         """
         try:
-            if self.shap_explainer is None or getattr(self, '_last_processed_input', None) is None:
+            if getattr(self, '_last_processed_input', None) is None:
                 return self.explainer.explain(profile, 0.5)  # Fallback to rule-based
             
             # Compute SHAP values
-            shap_values = self.shap_explainer.shap_values(self._last_processed_input)
+            if self.shap_explainer is None:
+                from xgboost import DMatrix
+                matrix = DMatrix(self._last_processed_input, nthread=1)
+                # Binary booster contributions include a final bias column.
+                shap_values = self.model.get_booster().predict(matrix, pred_contribs=True)[:, :-1]
+            else:
+                shap_values = self.shap_explainer.shap_values(self._last_processed_input)
             
             # Match the score convention for binary TreeExplainer outputs.
             if isinstance(shap_values, list):
@@ -969,54 +979,34 @@ class LoanAdvisor:
             if np.shape(shap_vals) != (len(self.feature_names),) or not np.isfinite(shap_vals).all():
                 raise ValueError("Invalid explanation")
             # Build feature importance list
-            feature_importance = []
-            for idx, feat_name in enumerate(self.feature_names):
-                shap_val = shap_vals[idx]
-                
-                # Check for significance (relaxed threshold)
-                is_significant = abs(shap_val) > 0.0001
-                
-                if is_significant:
-                    # Clean up feature name for display
-                    display_name = feat_name.replace('_', ' ').replace('  ', ' ')
-                    if '_' in feat_name:
-                        parts = feat_name.split('_')
-                        category = parts[0]
-                        value = '_'.join(parts[1:])
-                        display_name = f"{category}: {value}"
-                    
-                    feature_importance.append({
-                        "factor": display_name,
-                        "impact": "positive" if shap_val > 0 else "negative",
-                        "description": self._get_shap_description(feat_name, shap_val, self._last_raw_input),
-                        "_shap_value": shap_val  # Internal use only for sorting
-                    })
-            
+            # Sum signed one-hot contributions before ranking so a single
+            # category cannot appear as both favorable and unfavorable.
+            grouped = {}
+            for name, value in zip(self.feature_names, shap_vals):
+                label = self._friendly_feature_label(name)
+                grouped[label] = grouped.get(label, 0.0) + float(value)
+            feature_importance = [
+                {"factor": label, "impact": "positive" if value > 0 else "negative",
+                 "_shap_value": value}
+                for label, value in grouped.items() if abs(value) > 0.0001
+            ]
+
             # Sort by absolute SHAP value (most important first)
             feature_importance.sort(key=lambda x: abs(x['_shap_value']), reverse=True)
             
-            # If nothing passed threshold (rare), take top 5 anyway based on raw magnitude
+            # Zero contributions have no direction.
             if not feature_importance:
-                top_indices = sorted(range(len(shap_vals)), key=lambda i: abs(shap_vals[i]), reverse=True)[:5]
-                for idx in top_indices:
-                     feature_importance.append({
-                        "factor": self.feature_names[idx],
-                        "impact": "positive" if shap_vals[idx] > 0 else "negative",
-                        "description": "Contributing factor",
-                        "_shap_value": shap_vals[idx]
-                    })
+                self.explanation_method = "tree_shap"
+                return []
 
-            
-            # Skip detailed print for production stability
-            pass
-            
             # Include SHAP value for frontend chart visualization
             result = []
             for feat in feature_importance[:8]:
+                source_factor = feat["factor"]
                 result.append({
-                    "factor": feat["factor"],
+                    "factor": source_factor,
                     "impact": feat["impact"],
-                    "description": feat["description"],
+                    "description": self._get_shap_description(feat["_shap_value"]),
                     "shap_value": float(round(abs(feat["_shap_value"]), 6))  # Convert numpy float to Python float
                 })
             
@@ -1025,28 +1015,28 @@ class LoanAdvisor:
         except Exception:
             return self.explainer.explain(profile, 0.5)
     
-    def _get_shap_description(self, feature_name: str, shap_value: float, user_input: Dict) -> str:
-        """Generate human-readable description for SHAP feature"""
-        impact = "increases" if shap_value > 0 else "decreases"
-        
-        # Map feature to description
-        if "person_income" in feature_name:
-            return f"Annual income of Rs. {user_input.get('person_income', 0):,.0f} {impact} repayment capacity assessment."
-        elif "loan_amnt" in feature_name:
-            return f"Requested loan of Rs. {user_input.get('loan_amnt', 0):,.0f} {impact} debt-to-ratio stress level."
-        elif "credit_score" in feature_name:
-            return f"Credit Score of {user_input.get('credit_score', 0)} {impact} creditworthiness confidence."
-        elif "person_emp_exp" in feature_name:
-            return f"Employment vintage of {user_input.get('person_emp_exp', 0)} years {impact} career stability index."
-        elif "loan_percent_income" in feature_name:
-            return f"EMI-to-Income impact {impact} debt serviceability."
-        elif "cb_person_cred_hist_length" in feature_name:
-            return f"Credit history record of {user_input.get('cb_person_cred_hist_length', 0):.1f} years {impact} reliability rating."
-        elif "previous_loan_defaults" in feature_name:
-            return f"Past repayment behavior {impact} integrity assessment."
-        else:
-            return f"Financial parameter '{feature_name.replace('_', ' ')}' {impact} risk-weightage."
-    
+    def _friendly_feature_label(self, feature_name: str) -> str:
+        name = feature_name.lower().replace(" ", "_")
+        if name == "person_age": return "Age"
+        if "education" in name: return "Education"
+        if "percent_income" in name: return "Loan-to-income ratio"
+        if "home_ownership" in name: return "Home ownership"
+        if "loan_intent" in name or "intent_" in name: return "Loan purpose"
+        if "loan_amnt" in name or name.endswith("amnt"): return "Requested loan amount"
+        if "previous_loan_defaults" in name or "defaults_on_file" in name: return "Previous repayment history"
+        if "credit_score" in name or name.endswith("score"): return "Credit score"
+        if "emp_exp" in name: return "Employment experience"
+        if "income" in name: return "Income"
+        if "cred_hist" in name: return "Estimated credit history length"
+        return "Financial profile"
+
+    @staticmethod
+    def _get_shap_description(shap_value: float) -> str:
+        if shap_value == 0:
+            return "This factor did not change the model score."
+        direction = "raised" if shap_value > 0 else "lowered"
+        return f"This factor {direction} the raw model score relative to its baseline, before lender rules."
+
     def _rule_based_score(self, profile: Dict[str, Any]) -> float:
         """Fallback rule-based approval scoring - more realistic"""
         score = 0.65  # Higher base score for typical applicants

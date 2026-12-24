@@ -13,20 +13,21 @@ interface Message {
 const INITIAL_MESSAGE: Message = {
     id: '1',
     role: 'bot',
-    content: "Ask about loans or repayments. Chats are saved. Please leave out personal information, passwords and account numbers.",
+    content: "Ask me about loans, coding or any other topic. For questions about your application, documents or account, sign in. Please leave out personal information, passwords and account numbers.",
     timestamp: new Date(),
 };
 
 export function AIChatbot() {
-    const landing = useLocation().pathname === '/';
+    const path = useLocation().pathname.replace(/\/+$/, '');
+    const generalOnly = ['/participant', '/estimate', '/schemes'].includes(path);
     const [, refresh] = useState(0);
     useEffect(() => {
         const reset = () => refresh(value => value + 1);
         window.addEventListener('storage', reset);
         return () => window.removeEventListener('storage', reset);
     }, []);
-    const token = getToken();
-    return <Conversation key={token || 'guest'} token={token} landing={landing} />;
+    const token = generalOnly ? null : getToken();
+    return <Conversation key={generalOnly ? path : token || 'guest'} token={token} />;
 }
 
 interface Turn {
@@ -46,7 +47,7 @@ function displayTurn(turn: Turn, index: number): Message[] {
     ];
 }
 
-function Conversation({ token, landing }: { token: string | null; landing: boolean }) {
+function Conversation({ token }: { token: string | null }) {
     const [isOpen, setIsOpen] = useState(false);
     useEffect(() => {
         const open = () => setIsOpen(true);
@@ -69,13 +70,13 @@ function Conversation({ token, landing }: { token: string | null; landing: boole
     }, [messages, notice]);
 
     const [session, setSession] = useState<string>();
-    const [ready, setReady] = useState(false);
+    const [ready, setReady] = useState(!token);
     const [ticketBusy, setTicketBusy] = useState(false);
     const ticketPending = useRef(false);
     useEffect(() => {
         if (!isOpen || !token || ready || token !== getToken()) return;
         const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 8000);
+        const timer = setTimeout(() => controller.abort(), 2500);
         let active = true;
         fetch(API_BASE_URL + '/chat/history', {
             headers: { Authorization: 'Bearer ' + token }, signal: controller.signal, cache: 'no-store',
@@ -96,9 +97,9 @@ function Conversation({ token, landing }: { token: string | null; landing: boole
 
     const post = (path: string, body: object) => fetch(API_BASE_URL + path, {
         method: 'POST',
-        headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+        headers: { ...(token ? { Authorization: 'Bearer ' + token } : {}), 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
-        signal: AbortSignal.timeout(30000),
+        signal: AbortSignal.timeout(path.startsWith('/chat') ? 150000 : 30000),
     });
 
     const contactSupport = async () => {
@@ -122,15 +123,27 @@ function Conversation({ token, landing }: { token: string | null; landing: boole
     };
 
     const handleSend = async () => {
-        if (!ready || !token || token !== getToken() || sendingRef.current || !input.trim()) return;
+        if (!ready || (token && token !== getToken()) || sendingRef.current || !input.trim()) return;
         sendingRef.current = true;
         const currentInput = input.trim();
         setInput('');
         setNotice('');
+        const sentAt = new Date();
+        setMessages(prev => [
+            INITIAL_MESSAGE,
+            ...prev.slice(1).slice(-38),
+            { id: 'q-' + Date.now(), role: 'user', content: currentInput, timestamp: sentAt },
+        ]);
         setIsTyping(true);
         try {
-            const response = await post('/chat', { message: currentInput, session_id: session });
-            if (response.status === 404) {
+            const response = await post(token ? '/chat' : '/chat/public', token ? { message: currentInput, session_id: session } : { message: currentInput });
+            if (response.status === 503) {
+                setNotice('AI is busy or unavailable. Your question is ready to retry.');
+                setMessages(prev => prev.slice(0, -1));
+                setInput(currentInput);
+                return;
+            }
+            if (response.status === 404 && session) {
                 setSession(undefined);
                 setMessages([INITIAL_MESSAGE]);
                 setNotice('Chat expired. Send again to start a new chat.');
@@ -139,17 +152,25 @@ function Conversation({ token, landing }: { token: string | null; landing: boole
             }
             if (response.status === 401 || response.status === 403) {
                 setMessages([INITIAL_MESSAGE]);
-                setNotice('Please sign in again.');
-                return;
+                throw new Error('expired');
             }
             if (!response.ok) throw new Error();
-            const data: Turn = await response.json();
-            if (token !== getToken()) return;
+            const data: Turn & {provider?: string} = await response.json();
+            if (token && token !== getToken()) return;
+            if (typeof data.response !== 'string' || !data.response.trim()) throw new Error();
+            setNotice(data.provider === 'local' ? 'Generated by local AI' : 'AI unavailable - Showing a loan guide');
             setSession(data.session_id);
-            setMessages(prev => [INITIAL_MESSAGE, ...prev.slice(1).slice(-38), ...displayTurn(data, Date.now())]);
-        } catch {
-            setNotice(getFallbackResponse(currentInput));
-            setInput(currentInput);
+            setMessages(prev => [
+                INITIAL_MESSAGE,
+                ...prev.slice(1).slice(-39),
+                { id: 'a-' + Date.now(), role: 'bot', content: data.response + (data.sources?.length ? '\nGuides: ' + data.sources.join(', ') : ''), timestamp: data.timestamp ? new Date(data.timestamp) : new Date() },
+            ]);
+        } catch (error) {
+            if (token && token !== getToken()) return;
+            const expired = error instanceof Error && error.message === 'expired';
+            setNotice(expired ? 'Sign in again for private chat. Showing offline help.' : 'Offline help · Live chat unavailable');
+            setMessages(prev => [...prev, { id: 'offline-' + Date.now(), role: 'bot',
+                content: getFallbackResponse(currentInput), timestamp: new Date() }]);
         } finally {
             sendingRef.current = false;
             setIsTyping(false);
@@ -158,9 +179,14 @@ function Conversation({ token, landing }: { token: string | null; landing: boole
 
     // Fallback responses when API is unavailable
     const getFallbackResponse = (query: string): string => {
-        const lowerQuery = query.toLowerCase();
-        if (lowerQuery.includes('hi') || lowerQuery.includes('hello')) return "Hello! I'm your AI Credit Advisor. How can I help you today?";
-        return "The private assistant is temporarily unavailable. Please try again shortly. Confirm current loan rates and scheme rules with the official lender or scheme provider.";
+        if (/\b(otp|password|pin|fraud|scam)\b/i.test(query)) return 'Keep passwords, PINs and OTPs out of chat. For suspicious activity, contact your bank through its official support channel.';
+        if (/\b(paid|pay|payments?|repayments?|debited|overdue)\b/i.test(query)) return 'Check Repayments for your schedule and payment history. If money was debited but the payment is missing, contact Support before retrying.';
+        if (/\b(emi|emis|installments?|instalments?)\b/i.test(query)) return 'EMI means Equated Monthly Instalment. It is the scheduled monthly repayment of a loan. The amount depends on the principal, interest rate and repayment period.';
+        if (/\b(kyc|documents?|upload|verification)\b/i.test(query)) return 'Open your loan application and check the document checklist and review notes. Upload documents only through the secure upload form.';
+        if (/\b(status|track|pending|applications?)\b/i.test(query)) return 'Sign in and open My Loans to view the latest review status and any requested corrections. Offline help cannot check your account.';
+        if (/\b(schemes?|subsidy|student)\b/i.test(query)) return 'Open Find Schemes and filter by location and eligibility. Confirm current terms with the official scheme provider.';
+        if (/\b(eligible|eligibility|score|credit|estimate|approval)\b/i.test(query)) return 'Private Estimate can help you explore eligibility. The lender reviews verified information before making a decision.';
+        return 'I can answer basic questions about EMI, repayment, KYC, application status, eligibility and schemes offline. For other questions, try live chat again shortly.';
     };
 
     const handleKeyPress = (e: React.KeyboardEvent) => {
@@ -173,7 +199,7 @@ function Conversation({ token, landing }: { token: string | null; landing: boole
     return (
         <>
             {/* Floating Chat Button */}
-            {!isOpen && !landing && (
+            {!isOpen && (
                 <button
                     onClick={() => setIsOpen(true)}
                     className="fixed bottom-6 right-6 z-50 flex items-center gap-2 px-4 py-3 rounded-full bg-gradient-to-r from-cyan-500 to-teal-500 text-white shadow-lg hover:shadow-xl hover:scale-105 transition-all duration-300 group"
@@ -186,7 +212,7 @@ function Conversation({ token, landing }: { token: string | null; landing: boole
 
             {/* Chat Window */}
             {isOpen && (
-                <div className="fixed bottom-4 right-4 z-50 w-[380px] max-w-[calc(100vw-2rem)] h-[520px] max-h-[calc(100dvh-2rem)] rounded-2xl overflow-hidden shadow-2xl border border-gray-700/50 flex flex-col bg-[#0f1419] animate-in slide-in-from-bottom-5 duration-300">
+                <div className="fixed bottom-4 right-4 z-[1000] w-[380px] max-w-[calc(100vw-2rem)] h-[520px] max-h-[calc(100dvh-2rem)] rounded-2xl overflow-hidden shadow-2xl border border-gray-700/50 flex flex-col bg-[#0f1419] animate-in slide-in-from-bottom-5 duration-300">
                     {/* Header */}
                     <div className="flex items-center justify-between px-4 py-3 bg-gradient-to-r from-[#1a2332] to-[#0f1419] border-b border-gray-700/50">
                         <div className="flex items-center gap-3">
@@ -197,7 +223,7 @@ function Conversation({ token, landing }: { token: string | null; landing: boole
                                 <h3 className="font-semibold text-white text-sm">AI Credit Advisor</h3>
                                 <div className="flex items-center gap-1.5">
                                     <span className="w-2 h-2 bg-green-400 rounded-full animate-pulse" />
-                            <span className="text-xs text-gray-400">Private assistant</span>
+                            <span className="text-xs text-gray-400">{token ? 'Private assistant' : 'General guidance'}</span>
                                 </div>
                             </div>
                         </div>
@@ -244,7 +270,7 @@ function Conversation({ token, landing }: { token: string | null; landing: boole
                                     <Bot className="w-4 h-4 text-cyan-400" />
                                 </div>
                                 <div className="bg-[#1a2332] rounded-2xl rounded-bl-sm px-4 py-3 border border-gray-700/50">
-                                    <div className="flex gap-1.5">
+                                    <div role="status" className="flex items-center gap-1.5 text-xs text-gray-300">Thinking
                                         <span className="w-2 h-2 bg-cyan-400 rounded-full animate-bounce" style={{ animationDelay: '0ms' }} />
                                         <span className="w-2 h-2 bg-cyan-400 rounded-full animate-bounce" style={{ animationDelay: '150ms' }} />
                                         <span className="w-2 h-2 bg-cyan-400 rounded-full animate-bounce" style={{ animationDelay: '300ms' }} />
@@ -274,8 +300,8 @@ function Conversation({ token, landing }: { token: string | null; landing: boole
                                 onChange={(e) => setInput(e.target.value)}
                                 onKeyPress={handleKeyPress}
                                 maxLength={1000}
-                                disabled={!token || !ready || isTyping}
-                                placeholder={!token ? 'Sign in to chat' : 'Ask about your eligibility...'}
+                                disabled={!ready || isTyping}
+                                placeholder={token ? 'Ask a question...' : 'Ask a question...'}
                                 className="flex-1 bg-transparent text-white text-sm placeholder-gray-500 outline-none"
                             />
                             <button

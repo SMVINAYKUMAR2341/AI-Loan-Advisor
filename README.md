@@ -26,6 +26,21 @@ Before accepting live borrower data, verify staff access to individual cases, re
 
 Customers apply, submit documents, invite participants, sign agreements and track payments. Officers review applications, record custody, countersign and manage loan closure. A FastAPI service and PostgreSQL connect both portals.
 
+### Verification and offer changes
+
+A saved prediction is an assessment. The customer submits the completed application before officer review. Pausing a revision removes it from the active review queue. Save and resubmit changes to resume review. An officer working from an older revision must reload before recording a decision.
+
+A manager with `system.configure` and fresh authentication can publish product rules from the admin profile. Automatic approval requires submission, the eligibility decision, verified bank and KYC evidence, applicable participant and asset checks, and the published product limits. With no active rule, cases stay in manual review. A positive probability threshold requires a validated probability. The packaged model's displayed score does not qualify.
+
+The borrower previews the repayment schedule and accepts the offer before required participants sign. A revised offer requires new acceptance and signatures. Keep the database backup and encrypted file storage together. The agreement migration retains prior signed rows in `loan_agreement_versions` and serves active records through `loan_agreements`. Run schema initialization under a migration role on a staging restore before rollout. Check prior signed copies and application references after migration.
+
+### Payment testing
+
+Use an isolated database and synthetic accounts in development or test. Set `PAYMENT_MODE=sandbox` and inject a unique `SANDBOX_PAYMENT_WEBHOOK_SECRET` through the secret store. A pending payout is a reservation. Confirm the result with a signed sandbox callback before treating it as settled. Reconcile ambiguous attempts before retrying. The reminder worker runs scheduled sandbox collections only with `SANDBOX_AUTOPAY_ENABLED=1`.
+
+For optional Razorpay test collections, set `RAZORPAY_TEST_ENABLED=1` and supply `RAZORPAY_TEST_KEY_ID`, `RAZORPAY_TEST_KEY_SECRET` and `RAZORPAY_TEST_WEBHOOK_SECRET` privately. Select `razorpay_test` as the provider on `POST /payments/orders` and use a distinct `Idempotency-Key` for each operation. Point the test webhook to `/payments/webhooks/razorpay_test`. Local simulation and test orders do not transfer real money. Production payout integration requires separate provider onboarding and validation.
+
+
 [Local setup](#start-locally) | [Application workflow](#application-workflow) | [Architecture](#runtime-architecture) | [Cloud deployment](#cloud-deployment) | [Scaling](#scaling-and-rollback) | [Database](#database-operations) | [Testing](#verification)
 
 ## Start locally
@@ -56,13 +71,16 @@ flowchart TD
   B --> C[Purpose details and supporting evidence]
   C --> D{Additional participant?}
   D -->|Yes| E[Invitation, identity, income and consent]
-  D -->|No| F[Officer review]
+  D -->|No| F[Check supporting documents]
   E --> F
   F --> G{Collateral required or offered?}
-  G -->|Yes| H[Ownership, valuation, inspection, custody and receipts]
-  G -->|No| I[Verify KYC and bank details]
+  G -->|Yes| H[Owner consent and collateral documents]
+  G -->|No| I[Add KYC documents, account details and bank proof]
   H --> I
-  I --> J[Final officer approval]
+  I --> Q[Customer submits for review]
+  Q --> R[Officer verifies KYC, bank proof and applicable collateral]
+  R -->|Correction needed| C
+  R -->|Verified| J[Final officer approval]
   J --> K[Participants independently sign and approve sharing]
   K --> L[Borrower reviews and signs the 30-page agreement]
   L --> M[Lender countersigns and issues applicable instruments]
@@ -71,7 +89,11 @@ flowchart TD
   O --> P[Closure, discharge, original return and acknowledgement]
 ~~~
 
-The workflow skips inapplicable steps. Marriage alone does not add a spouse. A co-applicant, guarantor or security owner uses their own account. Production participant confirmation requires working SMTP. The guarantor's participation signature and the separate guarantee instrument are distinct records.
+The workflow skips inapplicable steps. Marriage alone does not add a spouse. Choose the relationship separately from the financial role. The borrower can prefill details or invite the participant to enter their own. Registered participants use their own account and production email confirmation requires SMTP. Guests open a private link and verify their phone by SMS. Declining agreement sharing pauses issuance until resolved.
+
+Set `PARTICIPANT_PUBLIC_URL` to the customer portal HTTPS origin and configure `PARTICIPANT_SMS_URL` and `PARTICIPANT_SMS_TOKEN` on the API server. The HTTPS gateway must accept bearer-authenticated JSON POST requests with `to` (including +91) and `message`. Keep the token in the deployment secret store. Guest links last seven days. Codes last five minutes and sessions last fifteen minutes.
+
+An officer compares the saved bank details with the submitted statement or cancelled cheque. A cheque does not replace a separately required KYC statement. The guarantor's participation signature and the separate guarantee instrument are distinct records.
 
 New v4.3 agreements preserve 21 sections within 30 pages. The signed snapshot includes verified collateral data, shared participant details, masked ID suffixes, signature images and verified originals. The **Attachments** menu in both portals provides the purpose evidence, asset evidence, valuations, available assay or inspection records, signed branch receipts and authorized participant files. A long schedule or large annexure set includes the full text inside the PDF. Uploaded originals keep their contents, including any visible identifiers. Review and redact documents as appropriate **before** sharing. Historical signed copies stay frozen. My Loans tracks later custody and release changes. The assessment is a separate product-specific report.
 

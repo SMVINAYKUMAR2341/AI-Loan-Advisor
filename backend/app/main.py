@@ -179,3 +179,6 @@ from app.api.routes.instruments import router as instruments_router
 app.include_router(instruments_router)
 app.include_router(chatbot_routes.router)
 app.include_router(tickets_routes.router)
+from app.api.routes import revisions, offers, payments, servicing, mandates, hybrid
+for module in (revisions, offers, payments, servicing, mandates, hybrid):
+    app.include_router(module.router)

@@ -5,10 +5,11 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Badge } from '@/components/ui/badge';
 import { User, Mail, Phone, Shield, Save, Loader2, Lock, Key, Eye, EyeOff } from 'lucide-react';
-import { adminApi } from '@/services/api';
+import { adminApi, apiFetch, ApiError } from '@/services/api';
 import { useToast } from '@/hooks/use-toast';
 
 interface AdminProfileData {
+    permissions: string[];
     id: string;
     customer_id: string;
     email: string;
@@ -426,8 +427,128 @@ export default function AdminProfile() {
                         </Button>
                     </CardContent>
                 </Card>
+                {profile?.permissions?.includes("system.configure") && <ApprovalRules />}
             </div>
         </AdminLayout>
     );
 }
 
+interface ApprovalRule {
+    product: string;
+    version: number;
+    enabled: boolean;
+    max_amount?: number;
+    min_probability?: number;
+    max_foir?: number;
+}
+
+const rulesPath = '/admin/hybrid/rules';
+
+function ApprovalRules() {
+    const [rules, setRules] = useState<ApprovalRule[]>([]);
+    const [product, setProduct] = useState('');
+    const [busy, setBusy] = useState(true);
+    const [error, setError] = useState('');
+    const [stale, setStale] = useState(false);
+    const { toast } = useToast();
+    const current = rules.find(rule => rule.product === product) ?? rules[0];
+
+    async function loadRules() {
+        setBusy(true);
+        setError('');
+        try {
+            const rows = await apiFetch<ApprovalRule[]>(rulesPath, { cache: 'no-store' });
+            setRules(rows);
+            setStale(false);
+            if (!rows.length) setError('No loan products available.');
+        } catch (err) {
+            setError(err instanceof Error ? err.message : 'Unable to load rules.');
+        } finally {
+            setBusy(false);
+        }
+    }
+
+    useEffect(() => { void loadRules(); }, []);
+
+    async function publish(event: React.FormEvent<HTMLFormElement>) {
+        event.preventDefault();
+        if (busy || stale || !current) return;
+        const fields = new FormData(event.currentTarget);
+        const enabled = fields.has('enabled');
+        if (!window.confirm(`Publish ${current.product} rules with automatic approval ${enabled ? 'enabled' : 'disabled'}?`)) return;
+        setBusy(true);
+        setError('');
+        try {
+            const saved = await apiFetch<ApprovalRule>(rulesPath, {
+                method: 'POST',
+                body: JSON.stringify({
+                    product: current.product,
+                    expected_version: current.version,
+                    enabled,
+                    max_amount: Number(fields.get('amount')),
+                    min_probability: Number(fields.get('probability')) / 100,
+                    max_foir: Number(fields.get('foir')),
+                }),
+            });
+            setRules(rows => rows.map(row => row.product === saved.product ? saved : row));
+            toast({ title: `${saved.product} rules published (v${saved.version})` });
+        } catch (err) {
+            if (err instanceof ApiError && err.status === 409) setStale(true);
+            setError(err instanceof Error ? err.message : 'Unable to publish rules.');
+        } finally {
+            setBusy(false);
+        }
+    }
+
+    const inputStyle = 'mt-1 w-full rounded-md bg-gray-900 border border-gray-700 text-white p-2';
+    return (
+        <Card className="bg-gray-800/50 border-gray-700">
+            <CardHeader>
+                <CardTitle className="flex items-center gap-2 text-white">
+                    <Shield className="h-5 w-5 text-teal-400" /> Automatic approval
+                </CardTitle>
+                <p className="text-sm text-gray-400">Applications still need all verification checks. Cases outside these limits stay with an officer.</p>
+            </CardHeader>
+            <CardContent className="space-y-4 text-sm text-gray-300">
+                {current && <>
+                    <label className="block">Loan product
+                        <select className={inputStyle} disabled={busy || stale} value={current.product}
+                            onChange={e => { setProduct(e.target.value); setError(''); }}>
+                            {rules.map(row => <option key={row.product}>{row.product}</option>)}
+                        </select>
+                    </label>
+                    <Badge variant="outline" className="text-teal-400 border-teal-500/30">
+                        {current.version ? `Published v${current.version} · ${current.enabled ? 'Enabled' : 'Disabled'}` : 'Unpublished · Manual review'}
+                    </Badge>
+                    <form key={current.product + ':' + current.version} onSubmit={publish}>
+                        <fieldset disabled={busy || stale} className="space-y-4">
+                            <div className="grid gap-3 sm:grid-cols-3">
+                                <label>Maximum loan (INR)
+                                    <Input className={inputStyle} required name="amount" type="number" min="0.01" max="1000000000000" step="0.01" defaultValue={current.max_amount} />
+                                </label>
+                                <label>Minimum validated probability (%)
+                                    <Input className={inputStyle} required name="probability" type="number" min="0" max="100" step="any"
+                                        defaultValue={current.min_probability == null ? 0 : Number((current.min_probability * 100).toPrecision(15))} />
+                                    <small>Use 0 for rules only. A higher threshold sends cases without a validated probability to manual review.</small>
+                                </label>
+                                <label>Maximum FOIR (%)
+                                    <Input className={inputStyle} required name="foir" type="number" min="0.01" max="100" step="any" defaultValue={current.max_foir} />
+                                </label>
+                            </div>
+                            <label className="flex items-center gap-2">
+                                <input type="checkbox" name="enabled" defaultChecked={current.enabled} className="accent-teal-500" />
+                                Enable automatic approval
+                            </label>
+                            <Button type="submit" className="w-full bg-teal-500/20 text-teal-400 hover:bg-teal-500/30 border border-teal-500/30">
+                                <Save className="h-4 w-4 mr-2" /> Publish rules
+                            </Button>
+                        </fieldset>
+                    </form>
+                </>}
+                {busy && <p role="status">{current ? 'Updating rules…' : 'Loading rules…'}</p>}
+                {error && <p role="alert" className="text-red-400">{error}</p>}
+                {(stale || (!current && error)) && <Button disabled={busy} onClick={loadRules}>Reload rules</Button>}
+            </CardContent>
+        </Card>
+    );
+}

@@ -143,6 +143,15 @@ def save_upload(value: str, data: bytes):
     return _put(*_remote(), key, data)
 
 
+def delete_upload(value: str):
+    key = upload_key(value)
+    if is_local():
+        upload_path(key).unlink(missing_ok=True)
+    else:
+        client, bucket = _remote()
+        client.delete_object(Bucket=bucket, Key=key)
+
+
 def read_upload(value: str, version_id=None) -> bytes:
     key = upload_key(value)
     if is_local():

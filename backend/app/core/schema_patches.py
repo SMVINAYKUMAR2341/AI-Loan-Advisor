@@ -750,6 +750,35 @@ async def _make_predictions_and_reviews_append_only(conn: AsyncConnection) -> No
             logger.info("Created trigger %s on %s", name, table)
 
 
+async def _private_prediction_delete(conn: AsyncConnection) -> None:
+    # The endpoint sets the scope only in the transaction holding the loan lock.
+    await conn.execute(text("""
+        CREATE OR REPLACE FUNCTION public.guard_prediction_change() RETURNS trigger
+        LANGUAGE plpgsql AS $$
+        BEGIN
+          IF TG_OP = 'DELETE' AND EXISTS (
+            SELECT 1 FROM public.loan_applications a
+            WHERE a.id = OLD.application_id
+              AND a.user_id::text || '/' || a.id::text = current_setting('loan.discard_scope', true)
+              AND a.lifecycle_status = 'PENDING_REVIEW'
+              AND a.features_json @> '{"underwriting": true}'
+              AND NOT (a.features_json ? 'review_submitted')
+              AND NOT EXISTS (SELECT 1 FROM public.officer_reviews r WHERE r.application_id=a.id)
+          ) THEN RETURN OLD; END IF;
+          RAISE EXCEPTION 'Protected loan prediction' USING ERRCODE='23514';
+        END $$
+    """))
+    if not await conn.scalar(text("""
+        SELECT EXISTS (SELECT FROM pg_trigger WHERE tgrelid='public.loan_predictions'::regclass
+        AND tgname='trg_loan_predictions_immutable' AND tgfoid='public.guard_prediction_change()'::regprocedure)
+    """)):
+        await conn.execute(text("DROP TRIGGER IF EXISTS trg_loan_predictions_immutable ON public.loan_predictions"))
+        await conn.execute(text("""
+            CREATE TRIGGER trg_loan_predictions_immutable BEFORE UPDATE OR DELETE ON public.loan_predictions
+            FOR EACH ROW EXECUTE FUNCTION public.guard_prediction_change()
+        """))
+
+
 REPORT_QR_TOKENS_TABLE = "report_qr_tokens"
 
 # Must match models.ReportQrToken. ``create_all`` creates the table first on
@@ -965,6 +994,10 @@ async def _create_agreement_artifacts(conn: AsyncConnection) -> None:
     """))
 
 
+    from app.services.agreement_versions import install
+    await install(conn)
+
+
 # Applied in order. Append new patches at the end.
 async def migrate_v001_listing_indexes(conn: AsyncConnection) -> None:
     """Match new and existing installations without changing existing records."""
@@ -986,6 +1019,7 @@ PATCHES = (
     _create_docs_lifecycle_events,
     _add_loan_application_lifecycle_status,
     _make_predictions_and_reviews_append_only,
+    _private_prediction_delete,
     _create_report_qr_tokens,
     _add_disbursement_safeguards,
     _add_bank_account_encryption_columns,
@@ -1005,7 +1039,7 @@ async def apply_schema_patches(conn: AsyncConnection) -> None:
 async def initialize_database_schema(conn: AsyncConnection) -> None:
     """Create namespaces before ORM tables, then apply migrations in one transaction."""
     from app.database import officer_review_schema
-    from app.services import mail_queue  # noqa: F401
+    from app.services import mail_queue, hybrid, mandates, payments, prepayment, revisions, participant_otp  # noqa: F401
 
     # Serialize the initial table creation too, not only the later patches.
     await conn.execute(text("SELECT pg_advisory_xact_lock(hashtext('app.core.schema_patches'))"))

@@ -1,6 +1,6 @@
-"""Deterministic simulated bank account verification."""
+"""Preliminary checks only."""
 
-import hashlib
+from uuid import uuid4
 import re
 from difflib import SequenceMatcher
 from typing import Any
@@ -36,7 +36,22 @@ def name_similarity(a: str, b: str) -> float:
     na, nb = _normalize_name(a), _normalize_name(b)
     if not na or not nb:
         return 0.0
-    if na == nb:
+    # Preserve all initials while allowing "S. M. Vinay" and "Vinay SM".
+    def parts(value):
+        words = value.split()
+        if len(words) > 1 and len(words[0]) == 1:
+            end = 1
+            while end < len(words) and len(words[end]) == 1:
+                end += 1
+            words = ["".join(words[:end]), *words[end:]]
+        if len(words) > 1 and len(words[-1]) == 1:
+            start = len(words) - 1
+            while start and len(words[start - 1]) == 1:
+                start -= 1
+            words = [*words[:start], "".join(words[start:])]
+        return sorted(words)
+
+    if na == nb or parts(na) == parts(nb):
         return 1.0
     seq_ratio = SequenceMatcher(None, na, nb).ratio()
     ta, tb = set(na.split()), set(nb.split())
@@ -66,7 +81,7 @@ def verify_bank_deterministic(
 
     if not IFSC_PATTERN.match(ifsc):
         return {
-            "account_verified": False,
+            "account_verified": False, "preliminary_passed": False,
             "verification_id": None,
             "bank_name": None,
             "name_match_score": 0.0,
@@ -74,26 +89,26 @@ def verify_bank_deterministic(
         }
     if not ACCOUNT_PATTERN.match(acct):
         return {
-            "account_verified": False,
+            "account_verified": False, "preliminary_passed": False,
             "verification_id": None,
             "bank_name": infer_bank_name(ifsc),
             "name_match_score": 0.0,
             "reason": "Invalid account number format (9-18 digits required)",
         }
 
-    score = name_similarity(account_holder_name, profile_name) if profile_name else 1.0
-    verified = score >= threshold
-    digest = hashlib.sha256(f"{application_id}:{acct}:{ifsc}".encode("utf-8")).hexdigest()[:12].upper()
-    ref = f"BNK-{digest}" if verified else None
+    score = name_similarity(account_holder_name, profile_name)
+    valid = bool((account_holder_name or "").strip()) and len(account_holder_name) <= 255
+    ref = str(uuid4()) if valid else None
 
     return {
-        "account_verified": verified,
+        "account_verified": False,
+        "preliminary_passed": valid,
+        "name_review_required": score < threshold or not (profile_name or "").strip(),
         "verification_id": ref,
         "bank_name": infer_bank_name(ifsc),
         "name_match_score": round(score, 3),
         "reason": (
-            "Bank account verified"
-            if verified
-            else f"Account holder name does not match profile name (score {score:.2f} < {threshold:.2f})"
+            "Preliminary checks passed. Officer verification required."
+            if valid else "Enter the account holder’s name as printed on the bank proof (up to 255 characters)."
         ),
     }

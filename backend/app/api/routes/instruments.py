@@ -135,9 +135,12 @@ async def queue(ident: UUID, admin=officer, db=session):
 
 
 async def bank_for(db, loan):
-    return await db.scalar(select(models.BankAccountDetails).where(
+    from app.kyc.bank_review import bank_verified
+    account = await db.scalar(select(models.BankAccountDetails).where(
         models.BankAccountDetails.application_id == loan.id,
         models.BankAccountDetails.user_id == loan.user_id))
+    require(await bank_verified(db, account), "Officer verification of bank proof required")
+    return account
 
 
 async def persist(db, loan, row, plan, actor, action, request, entry=None):
@@ -149,10 +152,12 @@ async def persist(db, loan, row, plan, actor, action, request, entry=None):
                       signed_at=plan["issued_at"], confirmed=True)
     elif action == "SIGNED":
         fields.update(consent=True, signed_at=entry["signed_at"])
-    await log_audit(db, actor.id, "INSTRUMENT_" + action, entity_type="loan_agreement",
+    if actor is None:
+        fields.update(guest_guarantor=entry["signer"], method=entry["method"])
+    await log_audit(db, actor.id if actor else None, "INSTRUMENT_" + action, entity_type="loan_agreement",
                     entity_id=row.agreement_id, description="Separate instrument " + action.lower(),
                     metadata=dict(fields, manifest_sha256=sha256_hex(row.payload.encode())),
-                    actor_type="customer" if action == "SIGNED" else "admin", request=request)
+                    actor_type="system" if actor is None else ("customer" if action == "SIGNED" else "admin"), request=request)
     await db.commit()
     return {"ok": True}
 
@@ -183,7 +188,7 @@ async def issue(ident: UUID, body: Issue, request: Request, admin=officer, db=se
     row = models.InstrumentPlan(agreement_id=a.id)
     db.add(row)
     notify(db, loan, loan.user_id, "Separate document requirements confirmed. Review My Loans.")
-    if person:
+    if person and not person.get("guest"):
         notify(db, loan, UUID(person["user"]), "Review your separate guarantee in Participation requests.")
     return await persist(db, loan, row, plan, admin, "ISSUED", request)
 
@@ -243,11 +248,14 @@ async def review(ident: UUID, kind: str, body: Review, request: Request, admin=o
     entry["history"].append(dict(revision=entry["revision"], status=entry["status"], at=stamp,
                                  note=body.note.strip(), sha256=entry["sha256"]))
     if body.decision == "Return":
+        if entry["signer"].startswith("guest:"):
+            plan.setdefault("returned_guarantees", []).append(dict(entry))
         for field in ("artifact", "sha256", "signed_at", "method"):
             entry.pop(field, None)
         entry["revision"] += 1
     entry["reviewer"] = str(admin.id)
-    notify(db, loan, UUID(entry["signer"]), entry["title"] + " - " + entry["status"])
+    if not entry["signer"].startswith("guest:"):
+        notify(db, loan, UUID(entry["signer"]), entry["title"] + " - " + entry["status"])
     return await persist(db, loan, row, plan, admin, entry["status"].upper(), request, entry)
 
 
@@ -275,3 +283,85 @@ async def personal_pdf(ident: UUID, kind: str, user=customer, db=session):
 @router.get("/admin/instruments/{ident}/{kind}/pdf")
 async def officer_pdf(ident: UUID, kind: str, admin=officer, db=session):
     return await download(db, ident, kind, actor=admin)
+
+
+class GuestAccess(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    session: str = Field(min_length=1, max_length=128, repr=False)
+
+
+class GuestSignature(GuestAccess):
+    revision: int
+    digest: str = Field(min_length=64, max_length=64)
+    consent: StrictBool
+    signature: str = Field(max_length=1500000, repr=False)
+
+
+async def guest_guarantee(db, token, signing=False):
+    from app.api.routes.underwriting import GUARANTEE_STAGES, guest_context
+
+    loan, case, data, key, person, access = await guest_context(db, token, "session")
+    if key != "guarantor" or not person.get("guest") or loan.lifecycle_status not in GUARANTEE_STAGES:
+        raise HTTPException(403, "Guest guarantor access required")
+    if signing:
+        require(loan.lifecycle_status == lifecycle.AGREEMENT_SIGNED, "Signing window closed")
+        require(underwriting.participant_current(data, key), "Review participation terms first")
+    _, agreement, _, row, plan = await context(db, loan.id, write=signing)
+    entry = entry_for(plan, "guarantee") if plan else None
+    if entry and (entry["kind"] != "guarantee" or entry["signer"] != service.guest_signer(agreement, person)):
+        raise HTTPException(403, "Guarantee belongs to a different signer")
+    return loan, agreement, row, plan, entry, case, data, access
+
+
+@router.post("/guest/instruments/list")
+async def guest_list(body: GuestAccess, db=session):
+    loan, agreement, _, plan, entry, *_ = await guest_guarantee(db, body.session)
+    closed = loan.lifecycle_status != lifecycle.AGREEMENT_SIGNED
+    entries = []
+    if entry:
+        record = {k: v for k, v in entry.items() if k not in ("signer", "artifact", "reviewer", "account")}
+        record["can_sign"] = not closed and entry["status"] in ("Awaiting signature", "Returned")
+        entries.append(record)
+    return dict(active=bool(agreement), issued=bool(plan), closed=closed, guarantee=True,
+                otp=False, entries=entries, reference=None, borrower_sha256=None,
+                countersigned_at=plan["issued_at"] if plan else None, final_sha256=None)
+
+
+@router.post("/guest/instruments/pdf")
+async def guest_pdf(body: GuestAccess, db=session):
+    _, agreement, _, _, entry, *_ = await guest_guarantee(db, body.session)
+    require(entry, "Guarantee not issued")
+    if entry.get("artifact"):
+        pdf = await service.file_bytes(db, agreement, entry)
+    else:
+        require(entry["status"] in ("Awaiting signature", "Returned"), "Signed file unavailable")
+        pdf = await run_in_threadpool(service.draft_pdf, agreement, entry)
+    digest = sha256_hex(pdf)
+    await log_audit(db, None, "INSTRUMENT_DOWNLOAD", entity_type="loan_agreement",
+                    entity_id=agreement.id, actor_type="system",
+                    metadata=dict(guest_guarantor=entry["signer"], kind="guarantee",
+                                  revision=entry["revision"], pdf_sha256=digest))
+    await db.commit()
+    return Response(pdf, media_type="application/pdf", headers={
+        "Content-Disposition": f'attachment; filename="guarantee-r{entry["revision"]}.pdf"',
+        "Cache-Control": "private, no-store", "X-Content-SHA256": digest})
+
+
+@router.post("/guest/instruments/sign")
+async def guest_sign(body: GuestSignature, request: Request, db=session):
+    import json
+
+    loan, agreement, row, plan, entry, case, data, access = await guest_guarantee(db, body.session, True)
+    require(entry and body.consent and body.revision == entry["revision"] and body.digest == entry["digest"]
+            and entry["status"] in ("Awaiting signature", "Returned"), "Review and accept the current guarantee")
+    require(plan["master_sha"] == await service.master_digest(db, agreement), "Agreement changed")
+    png = await run_in_threadpool(validate_signature_png, body.signature)
+    entry.update(status="Pending verification", signed_at=datetime.now(timezone.utc).isoformat(),
+                 method="Guest SMS verification and drawn signature")
+    pdf = await run_in_threadpool(instrument_pdf, agreement, entry, png)
+    entry.update(sha256=sha256_hex(pdf), artifact=dict(agreement=str(agreement.id), signer=entry["signer"],
+                 revision=entry["revision"], pdf=base64.b64encode(pdf).decode()))
+    access.pop("session")
+    case.payload = encrypt_text(json.dumps(data, allow_nan=False))
+    notify(db, loan, loan.user_id, "Guarantor agreement submitted for verification.")
+    return await persist(db, loan, row, plan, None, "SIGNED", request, entry)

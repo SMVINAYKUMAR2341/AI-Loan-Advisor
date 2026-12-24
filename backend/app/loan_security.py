@@ -54,8 +54,14 @@ def _add(pages, title, rows, review):
 
 def _shared(case, key):
     person = (case.get("roles") or {}).get(key) or {}
+    if case.get("disclosure_required") or "issued_participants" in case or person.get("signed_snapshot"):
+        from app.services.underwriting import participant_current
+        if not person or not participant_current(case, key):
+            return None
+        if "issued_participants" in case and case["issued_participants"].get(key) != person["signed_snapshot"]:
+            return None
     signed = person.get("signed")
-    if (person.get("share_agreement") is True and not person.get("declined")
+    if (person.get("share_agreement") is True and not person.get("declined") and not person.get("sharing_declined")
             and (signed is True or _date(signed))
             and (case.get("reviews") or {}).get(key, {}).get("status") == "Verified"):
         return person
@@ -79,6 +85,7 @@ def security_pages(case: dict | None) -> list[tuple[str, str, str]]:
             capacity += " (spouse)"
         rows = _fields(
             ("Capacity", capacity), ("Name", _text(person.get("name"))),
+            ("Relationship", _text(person.get("relationship"))),
             ("Employment", _text(person.get("employment"))),
             ("Monthly income INR", _number(person.get("income"))),
             ("Monthly debt INR", _number(person.get("debt"))),
@@ -93,12 +100,17 @@ def security_pages(case: dict | None) -> list[tuple[str, str, str]]:
         rows += _fields(("Verified evidence", ", ".join(docs)),
                         ("Verified on", _date(reviews[key].get("at"))),
                         ("Signed on", _date(person.get("signed"))))
-        # Reconstruct from contractual fields only, never participant free-form details.
-        rows.append(obligation)
-        rows += _fields(("Principal INR", _number(case.get("amount"))),
-                        ("Annual rate (%)", _number(case.get("rate"))),
-                        ("Months", _number(case.get("months"))),
-                        ("Monthly EMI INR", _number(case.get("emi"))))
+        if person.get("signed_snapshot"):
+            rows.append("Disclosure: " + _text(person.get("sharing_consent")))
+            # _shared validated this statement against the current participant terms.
+            rows.append("Signed undertaking: " + _text(person["signed_terms"]))
+        else:
+            # Historical packets never interpolate unverified free-form statements.
+            rows.append(obligation)
+            rows += _fields(("Principal INR", _number(case.get("amount"))),
+                            ("Annual rate (%)", _number(case.get("rate"))),
+                            ("Months", _number(case.get("months"))),
+                            ("Monthly EMI INR", _number(case.get("emi"))))
         _add(pages, title, rows, "Signed in the participant portal. Agreement sharing authorised.")
 
     participant("co-applicant", "Joint repayment undertaking", "Co-applicant",
@@ -119,7 +131,7 @@ def security_pages(case: dict | None) -> list[tuple[str, str, str]]:
         if owner == "Self" and owner_key not in (case.get("roles") or {}):
             name = _text(asset.get("owner_name"))
         elif person := _shared(case, owner_key):
-            name = _text(asset.get("owner_name")) or _text(person.get("name"))
+            name = _text(person.get("name")) or _text(asset.get("owner_name"))
         rows = [ref] + _fields(
             ("Asset reference", _text(key)),
             ("Description", _text(asset.get("description"))),

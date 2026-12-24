@@ -221,7 +221,12 @@ export default function LoanDisbursement() {
         submitKey.current = null;
         setResult(payout);
         setStage('success');
-        toast({
+        toast(payout.status === 'PENDING' ? {
+          title: 'Payout pending',
+          description: 'Waiting for sandbox confirmation. No transfer has been confirmed.',
+        } : !['SUCCESS', 'COMPLETED'].includes(payout.status) ? {
+          title: 'Check payout status', description: payout.status, variant: 'destructive',
+        } : {
           title: 'Loan disbursed',
           description: `${formatExactCurrency(payout.net_amount)} sent to ${loan.customer_name}, UTR ${payout.utr ?? 'not returned'}.`,
         });
@@ -452,7 +457,7 @@ export default function LoanDisbursement() {
             <DialogHeader>
               <DialogTitle className="text-white flex items-center gap-2">
                 <Send className="h-5 w-5 text-teal-400" />
-                {stage === 'success' ? 'Disbursement Complete' : 'Disburse Loan'}
+                {stage === 'success' ? 'Payout status' : 'Disburse Loan'}
               </DialogTitle>
             </DialogHeader>
 
@@ -490,6 +495,14 @@ export default function LoanDisbursement() {
                   <h3 className="text-xl font-bold text-white animate-pulse">Processing Transfer...</h3>
                   <p className="text-gray-400 max-w-xs mx-auto">The server checks the preconditions again, records the payout and builds the EMI schedule.</p>
                 </div>
+              </div>
+            ) : stage === 'success' && result && !['SUCCESS', 'COMPLETED'].includes(result.status) ? (
+              <div role="status" className="space-y-4 py-6">
+                <h3 className="text-xl font-semibold">{result.status === 'PENDING' ? 'Awaiting payout confirmation' : 'Payout requires review'}</h3>
+                <p>Sandbox · {result.status} · {formatExactCurrency((result.amount_paise ?? 0) / 100)}</p>
+                <p className="break-all text-sm text-slate-400">Reference {result.attempt_id}</p>
+                <p>The repayment schedule starts only after confirmed settlement.</p>
+                <Button onClick={() => handleClose(false)}>Close</Button>
               </div>
             ) : stage === 'success' ? (
               <div className="py-8 flex flex-col items-center justify-center space-y-6 animate-in fade-in zoom-in duration-300">

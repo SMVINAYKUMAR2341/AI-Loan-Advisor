@@ -2,6 +2,7 @@
 
 from uuid import UUID
 
+from app.services.assessment_view import current_prediction
 from app import lifecycle, models
 from app.api.routes.underwriting import (
     check,
@@ -33,11 +34,12 @@ async def branches(db):
 
 @router.get("/admin/custody")
 async def queue(admin=officer, db=session):
+    from app.services.review_scope import in_queue
     rows = await db.execute(
         select(models.LoanApplication, Case)
         .join(Case, Case.application_id == models.LoanApplication.id)
         .where(
-            models.LoanApplication.lifecycle_status.in_(
+            in_queue(), models.LoanApplication.lifecycle_status.in_(
                 lifecycle.APPROVED_STAGES + lifecycle.DISBURSED_STAGES + (lifecycle.DOCUMENTS_REQUIRED,)
             )
         )
@@ -77,6 +79,9 @@ async def sites(admin=officer, db=session):
 
 async def mutate(db, ident, body, operator, staff):
     loan, row, d = await load(db, ident, None if staff else operator, True)
+    if staff:
+        from app.services.review_scope import require_submitted
+        require_submitted(loan)
     require(d.get("custody_version"), "Legacy case requires manual reconciliation")
     check(row, body)
     key = await cu.apply(db, loan, d, body, staff, operator.id, evidence)
@@ -86,6 +91,9 @@ async def mutate(db, ident, body, operator, staff):
         if body.action == "Delay":
             message = "Return delay: " + body.note
         notify(db, loan, loan.user_id, message)
+    from app.services.hybrid import evaluate
+    if await evaluate(db, loan):
+        d = read(row)
     result = view(loan, row, d, staff)
     await db.commit()
     return result
@@ -266,6 +274,66 @@ async def attachment(ident: UUID, file_id: UUID, user=customer, db=session):
         if record:
             return binary(await read_evidence(record), str(file_id))
     raise HTTPException(404, "Document unavailable")
+
+
+@router.get("/my-loans/{ident}/agreement-draft")
+async def agreement_draft(ident: UUID, user=customer, db=session):
+    """Borrower-only preview. Never issue an agreement or advance the loan."""
+    from decimal import Decimal
+    from types import SimpleNamespace
+    from datetime import datetime, timezone
+    from app.disbursement import formula_emi, money
+    from app.term_packet import current_packet
+    from app.services.agreement_compact import render_async
+
+    loan = await owned(db, ident, user)
+    if loan.lifecycle_status == lifecycle.REJECTED or await db.scalar(
+        select(models.LoanAgreement.id).where(models.LoanAgreement.application_id == ident)
+    ):
+        raise HTTPException(409, "Draft unavailable. Check your loan records.")
+    row = await db.get(Case, ident)
+    prediction = await db.scalar(select(models.LoanPrediction).where(
+        models.LoanPrediction.application_id == ident))
+    prediction = current_prediction(loan, prediction)
+    if not row or not prediction or prediction.interest_rate is None or not loan.loan_duration:
+        raise HTTPException(409, "Complete the assessment first.")
+    case = read(row)
+    amount, months, rate = loan.loan_amount, loan.loan_duration, prediction.interest_rate
+    emi = float(formula_emi(money(amount), Decimal(str(rate)), months))
+    fee = float(money(money(amount) * Decimal("0.02")))
+    security = ", ".join(a["kind"] for a in case["assets"].values()) or "None listed"
+    bank = await db.scalar(select(models.BankAccountDetails).where(
+        models.BankAccountDetails.application_id == ident, models.BankAccountDetails.user_id == user.id))
+    packet, _ = current_packet(user.full_name or user.email, ident, loan.loan_purpose,
+                               security, amount, rate, months, emi, fee, case, bank=bank)
+    files = []
+    def include(name, raw):
+        checked = binary(raw, name)
+        ext = checked.headers["Content-Disposition"].split(".")[-1].strip('"')
+        files.append((name+"."+ext, name, checked.media_type, raw))
+
+    from app.services.agreement_evidence import borrower_section, borrower_files
+    files.extend(await borrower_files(db, ident, user.id, draft=True))
+    for uid, info in (await attachments(db, ident)).items():
+        key = info["key"]
+        if case["files"].get(key) != uid or not (
+            key in ("purpose", "registration") or key.partition("-extra-")[0] in case["assets"]
+        ):
+            continue
+        record = await db.scalar(select(Evidence).where(
+            Evidence.application_id == ident, Evidence.id == UUID(uid)))
+        if record:
+            include("loan-"+key, await read_evidence(record))
+    sections = packet.split(chr(12))
+    sections[0] += " Unsigned draft only. Terms and uploads are subject to verification."
+    sections.extend(borrower_section(user, loan, bank, case).split(chr(12))[1:])
+    for start in range(0, len(files), 6):
+        sections.append("Uploaded documents " + str(start//6+1) + "\n\n" +
+            "\n".join(f[0] for f in files[start:start+6]) +
+            "\n\nOpen the PDF attachments panel to view the originals. Restricted copies are excluded.")
+    draft = SimpleNamespace(id=ident, agreement_version="v4.3", created_at=datetime.now(timezone.utc),
+        signed_at=None, loan_amount=amount, tenure_months=months, agreement_summary=chr(12).join(sections))
+    return binary(await render_async(draft, None, files), "LoanAgreement_DRAFT_"+str(ident))
 
 
 @router.get("/my-loans/{ident}/print/{kind}")

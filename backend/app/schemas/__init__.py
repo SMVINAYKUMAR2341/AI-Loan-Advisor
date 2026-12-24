@@ -78,6 +78,9 @@ class ResetPassword(BaseModel):
     token: str = Field(max_length=2048, repr=False)
     new_password: str = Field(min_length=8, repr=False)
 
+class PasswordRecoveryRequest(BaseModel):
+    email: EmailStr
+
 
 
 class AdminProfileUpdate(BaseModel, extra="forbid"):

@@ -23,7 +23,9 @@ variable "prediction_service" {
 }
 
 locals {
-  prediction = var.prediction_service == null ? {} : { active = var.prediction_service }
+  prediction_active  = 2
+  prediction_waiting = 4
+  prediction         = var.prediction_service == null ? {} : { active = var.prediction_service }
 }
 
 resource "google_service_account" "prediction" {
@@ -41,7 +43,7 @@ resource "google_cloud_run_v2_service" "prediction" {
 
   template {
     service_account                  = google_service_account.prediction[each.key].email
-    max_instance_request_concurrency = 6
+    max_instance_request_concurrency = local.prediction_active + local.prediction_waiting
     timeout                          = "20s"
     scaling {
       min_instance_count = each.value.min_instances
@@ -50,7 +52,7 @@ resource "google_cloud_run_v2_service" "prediction" {
     containers {
       image   = each.value.image
       command = ["python"]
-      args    = ["-m", "uvicorn", "backend.prediction_main:app", "--host", "0.0.0.0", "--port", "8080", "--workers", "1", "--no-access-log"]
+      args    = ["-m", "uvicorn", "prediction_main:app", "--host", "0.0.0.0", "--port", "8080", "--workers", "1", "--no-access-log"]
       ports {
         container_port = 8080
       }
@@ -60,8 +62,8 @@ resource "google_cloud_run_v2_service" "prediction" {
       }
       dynamic "env" {
         for_each = {
-          PREDICTION_MAX_CONCURRENCY           = "2"
-          PREDICTION_MAX_WAITING               = "4"
+          PREDICTION_MAX_CONCURRENCY           = tostring(local.prediction_active)
+          PREDICTION_MAX_WAITING               = tostring(local.prediction_waiting)
           PREDICTION_QUEUE_TIMEOUT_SECONDS     = "0.5"
           PREDICTION_EXECUTION_TIMEOUT_SECONDS = "10"
           OMP_NUM_THREADS                      = "1"

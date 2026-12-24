@@ -18,7 +18,8 @@ from app import schemas
 router = APIRouter()
 
 
-@router.api_route("/", operation_id="read_root__get", methods=["GET", "HEAD"])
+@router.head("/", include_in_schema=False)
+@router.get("/", operation_id="read_root__get")
 def read_root():
     return {"message": "Loan Advisor API is running", "version": "1.0.0"}
 

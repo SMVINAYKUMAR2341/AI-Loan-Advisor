@@ -31,6 +31,29 @@ def bank_fingerprint(bank):
                                   bank.account_holder_name, bank.bank_name, bank.ifsc_code]).encode())
 
 
+def guest_signer(agreement, person):
+    phone = person.get("_access", {}).get("phone")
+    require(person.get("guest") and phone and person.get("signed_snapshot")
+            and person.get("accepted") and person.get("signed") and not person.get("declined")
+            and not person.get("sharing_declined"), "Guest guarantor consent required")
+    return "guest:" + sha256_hex(json.dumps(
+        [str(agreement.id), "guarantor", phone, person["signed_snapshot"]]).encode())
+
+
+def draft_pdf(agreement, entry):
+    from app.services.loan_documents import Folio
+    pdf = Folio("Independent instrument", agreement.id, "Unsigned draft")
+    pdf.start(f"Separate execution   /   Revision {entry['revision']}", entry["title"])
+    pdf.paragraph(entry["name"], 12)
+    pdf.table([("Capacity", entry["role"]), ("Application", str(agreement.application_id))])
+    pdf.paragraph(entry["terms"], 10.5)
+    pdf.heading("Terms fingerprint   /   SHA-256")
+    pdf.paragraph(entry["digest"], 9)
+    pdf.signature(None, "", entry["role"].upper())
+    pdf.check()
+    return bytes(pdf.output())
+
+
 def make_plan(a, bank, customer, person, selected, officer, reference, stamp, master_sha):
     kinds = set(selected)
     if person:
@@ -65,9 +88,10 @@ def make_plan(a, bank, customer, person, selected, officer, reference, stamp, ma
                      "for instalment 1 only, on its scheduled due date one month after payout. This authority "
                      "expires after that date or earlier settlement. No repeat debit or other charges are authorised.")
         else:
-            require(person.get("user") and person.get("accepted") and person.get("name"),
+            signer = guest_signer(a, person) if person.get("guest") else person.get("user")
+            require(signer and person.get("accepted") and person.get("name"),
                     "Confirm the assigned guarantor before issuing documents")
-            require(person["user"] != str(customer.id), "A borrower cannot guarantee their own loan")
+            require(signer != str(customer.id), "A borrower cannot guarantee their own loan")
             terms = (f"I guarantee the debt of {name} to {lender}. On default and written demand, I will pay "
                      f"the unpaid principal up to {amount} plus outstanding contractual interest at {rate}. "
                      f"The scheduled term is {a.tenure_months} months. This guarantee ends on settlement of "
@@ -75,7 +99,7 @@ def make_plan(a, bank, customer, person, selected, officer, reference, stamp, ma
         entry = dict(title=TITLES[kind], kind=kind, terms=terms,
                      role="Guarantor" if kind == "guarantee" else "Borrower",
                      name=person["name"] if kind == "guarantee" else name,
-                     signer=person["user"] if kind == "guarantee" else str(customer.id),
+                     signer=signer if kind == "guarantee" else str(customer.id),
                      revision=1, status="Awaiting signature", history=[])
         if kind in ("standing", "debit"):
             entry["account"] = account
@@ -86,6 +110,16 @@ def make_plan(a, bank, customer, person, selected, officer, reference, stamp, ma
 
 
 async def file_bytes(db, agreement, entry):
+    # Registered artifacts require a users FK. Guest artifacts live in the encrypted
+    # manifest, bound to the agreement, guest identity and revision.
+    if entry["signer"].startswith("guest:"):
+        artifact = entry.get("artifact") or {}
+        require(entry["kind"] == "guarantee" and artifact.get("agreement") == str(agreement.id)
+                and artifact.get("signer") == entry["signer"] and artifact.get("revision") == entry["revision"],
+                "Guest guarantee unavailable")
+        data = base64.b64decode(artifact["pdf"], validate=True)
+        require(sha256_hex(data) == entry["sha256"], "Signed file integrity check failed")
+        return data
     artifact = await db.get(models.InstrumentArtifact, UUID(entry["artifact"]))
     require(artifact and artifact.agreement_id == agreement.id and artifact.kind == entry["kind"]
             and artifact.revision == entry["revision"] and str(artifact.signer_id) == entry["signer"],
@@ -105,6 +139,9 @@ async def master_digest(db, agreement):
 async def blockers(db, agreement, bank, verify_files=False):
     if getattr(agreement, "agreement_version", None) not in ("v4.0", "v4.1", "v4.2", "v4.3"):
         return []
+    from app.kyc.bank_review import bank_verified
+    if not await bank_verified(db, bank):
+        return ["Officer verification of bank proof required"]
     plan = read(await db.get(models.InstrumentPlan, agreement.id))
     if not plan:
         return ["Officer must confirm the separate document requirements"]

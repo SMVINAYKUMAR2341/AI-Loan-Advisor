@@ -283,6 +283,7 @@ export function CustodyDesk({
             )}
         </div>
       ))}
+      {pre && <p className={card}>Review uploaded documents online. Request originals or propose a visit only when needed. Outstanding requests must be completed before final approval. Pledged gold and silver still require physical custody.</p>}
       {Object.entries(c.originals || {}).map(([label, x]) => (
         <div key={label} className={card}>
           <strong>{label}</strong>

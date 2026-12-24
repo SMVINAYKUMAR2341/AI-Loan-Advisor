@@ -1,3 +1,4 @@
+from app.services.assessment_view import current_prediction
 from app.services import pdf_client
 from hashlib import sha256
 from app import aggregates
@@ -104,6 +105,7 @@ async def get_customer_analysis(
     application_id: UUID,
     response: Response,
     pdf: bool = False,
+    explain: bool = False,
     current_user: models.User = Depends(auth.get_current_user),
     db: AsyncSession = Depends(database.get_db),
 ):
@@ -121,6 +123,35 @@ async def get_customer_analysis(
         await record_access(db, application.id, current_user.id, "ESTIMATE_DOWNLOAD",
                             pdf_sha256=headers["X-Content-SHA256"])
         return Response(content=pdf_bytes, media_type="application/pdf", headers=headers)
+    prediction = current_prediction(application, application.prediction)
+    analysis = reports._analysis(application)
+    analysis.pop("terms", None)
+    analysis["credit_score"]["display"] = prediction.credit_score_band
+    if data["budget"]:
+        analysis["income_analysis"].update(data["budget"])
+    analysis["model_version"] = prediction.model_version
+    analysis["model_score"] = (prediction.ml_probability
+        if (prediction.model_version or "").startswith("xgboost_") else None)
+    if (explain and analysis["model_score"] is not None and
+            not any("shap_value" in f for f in analysis["explanations"])):
+        from app.services.inference import _analyze_loan, run_prediction_with_backpressure
+        try:
+            features = application.features_json or {}
+            inputs = {k: features[k] for k in schemas.LoanApplicationCreate.model_fields
+                      if k != "intake" and k in features}
+            result = await run_prediction_with_backpressure(_analyze_loan, inputs)
+            saved = (features.get("revision_prediction") or {}).get("inference_metadata") or {}
+            replay = result.get("inference_metadata") or {}
+            if (all(saved.get(k) is None or saved[k] == replay.get(k)
+                    for k in ("artifact_id", "feature_schema_version", "raw_class0_score")) and
+                    result.get("model_version") == prediction.model_version and
+                    result.get("ml_probability") == prediction.ml_probability and
+                    result.get("approval_probability") == prediction.approval_probability):
+                analysis["recomputed"] = [f for f in result["explanations"] if "shap_value" in f]
+        except (HTTPException, ValueError, KeyError, TypeError, RuntimeError, TimeoutError):
+            logger.warning("Optional feature explanation unavailable")
+    data.update(analysis=analysis, **{key: analysis[key] for key in (
+        "approval_probability", "credit_score", "risk", "decision", "decision_reason", "explanations")})
     await record_access(db, application.id, current_user.id, "ESTIMATE_VIEW")
     response.headers.update(headers)
     return data

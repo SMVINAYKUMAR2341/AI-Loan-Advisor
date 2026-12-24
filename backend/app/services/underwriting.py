@@ -58,6 +58,11 @@ def require(condition, message):
 
 
 def save(db, row, data, actor, action, target=""):
+    if action in ("Sign", "GuestSign") and target in data["roles"]:
+        person = data["roles"][target]
+        if person.get("share_agreement") is True:
+            person["signed_snapshot"] = participant_snapshot(data, target)
+            require(participant_current(data, target), "Review and sign the current disclosure")
     row.version += 1
     data["history"].append({"action": action, "target": target, "actor": str(actor), "at": now()})
     row.payload = encrypt_text(json.dumps(data, allow_nan=False))
@@ -86,6 +91,7 @@ def create(db, loan, intake, result):
         roles.setdefault("guarantor", {"spouse": False})
     data = {
         "custody_version":1,
+        "disclosure_required": True,
         "submitted":intake.model_dump(),
         "policy": rules,
         "product": product,
@@ -103,6 +109,7 @@ def create(db, loan, intake, result):
         "emi": result["emi"]["monthly"],
         "history": [],
     }
+    data["emi"] = contractual_emi(data)
     row = Case(application_id=loan.id, version=0)
     db.add(row)
     save(db, row, data, loan.user_id, "Submitted")
@@ -164,6 +171,66 @@ def assess(loan, d):
     }
 
 
+def contractual_emi(data):
+    from decimal import Decimal
+    from app.services.emi_schedule import formula_emi, money
+    return float(formula_emi(money(data["amount"]), Decimal(str(data["rate"])), data["months"]))
+
+
+def participant_snapshot(data, key):
+    from hashlib import sha256
+    person = data["roles"][key]
+    fields = ("accepted", "name", "relationship", "guest", "spouse", "employment",
+              "income", "debt", "aadhaar_last4", "pan_last4", "signed", "signed_terms",
+              "sharing_consent", "signature_png")
+    # Evidence IDs are immutable. Exclude registration and lien documents added after signing.
+    slots = {k: v for k, v in data["files"].items()
+             if k == "purpose" or k == key or k == key + "-income" or k.endswith("-receipt")
+             or any(k == a or k in (a+"-valuation", a+"-inspection", a+"-assay")
+                    or k.startswith(a+"-extra-") for a in data["assets"])}
+    payload = [key, {f: person.get(f) for f in fields}, slots, data["assets"],
+               data["amount"], data["rate"], data["months"], data["emi"]]
+    return sha256(json.dumps(payload, sort_keys=True, allow_nan=False).encode()).hexdigest()
+
+
+def participant_current(data, key):
+    from app.api.routes.underwriting import SHARING, terms, verified_group
+    from app.agreements import validate_signature_png
+    person = data["roles"][key]
+    try:
+        if (person.get("declined") or person.get("sharing_declined")
+                or not person.get("accepted") or not person.get("name")
+                or person.get("share_agreement") is not True
+                or person.get("sharing_consent") != SHARING
+                or not verified_group(data, key)
+                or person.get("signed_terms") != terms(data, key)
+                or person.get("signed_snapshot") != participant_snapshot(data, key)):
+            return False
+        datetime.fromisoformat(person["signed"])
+        validate_signature_png(person["signature_png"])
+        return True
+    except (KeyError, TypeError, ValueError, HTTPException):
+        return False
+
+
+def disclosure_pending(data):
+    pending = []
+    for key, person in data["roles"].items():
+        if person.get("sharing_declined") or person.get("declined"):
+            pending.append(key + " declined sharing. Agreement paused")
+        elif not participant_current(data, key):
+            pending.append(key + " current signature and sharing consent")
+    snapshots = {k: p.get("signed_snapshot") for k, p in data["roles"].items()}
+    if "issued_participants" in data and snapshots != data["issued_participants"]:
+        pending.append("Participant list changed after issue")
+    return pending
+
+
+def require_disclosures(data):
+    pending = disclosure_pending(data)
+    require(not pending, ", ".join(pending))
+
+
 def outstanding(loan, data):
     pending = assess(loan, data)["missing"]
     if data.get("custody_version") and loan.lifecycle_status not in lifecycle.DISBURSED_STAGES:
@@ -175,6 +242,14 @@ def outstanding(loan, data):
     for key, person in data["roles"].items():
         if not person.get("signed"):
             pending.append(key + " signature")
+    if data.get("disclosure_required") or "issued_participants" in data or any(
+        p.get("signed_snapshot") or p.get("sharing_declined") for p in data["roles"].values()
+    ):
+        pending.extend(disclosure_pending(data))
+        if data["roles"] and "issued_participants" in data and (
+            data["amount"] != loan.loan_amount or data["months"] != loan.loan_duration
+        ):
+            pending.append("Loan terms changed after participant signing")
     if data["assets"] and not data.get("lien"):
         pending.append("Security creation")
     return pending
@@ -187,6 +262,7 @@ async def ready(db, loan):
             data.get("final") and not assess(loan, data)["missing"],
             "Awaiting final verification and officer approval",
         )
+        require_disclosures(data)
         await verify_bank(db, loan)
 
 
@@ -194,7 +270,8 @@ async def verify_bank(db, loan):
     bank = await db.scalar(
         select(models.BankAccountDetails).where(models.BankAccountDetails.application_id == loan.id)
     )
-    require(bank and bank.is_verified and not bank.requires_reentry, "Verify the payout account")
+    from app.kyc.bank_review import bank_verified
+    require(bank and await bank_verified(db, bank) and not bank.requires_reentry, "Verify the payout account")
     require(
         (await lifecycle.load_kyc_evidence(db, loan.id)).required_verified, "Applicant KYC is incomplete"
     )

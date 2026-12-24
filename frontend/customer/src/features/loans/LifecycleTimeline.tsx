@@ -91,7 +91,8 @@ function LifecycleStatusBadge({ status }: { status?: string | null }) {
     );
 }
 
-interface LifecycleTimelineProps {
+export interface LifecycleTimelineProps {
+    reviewSubmitted?: boolean;
     applicationId: string;
     /** Status from the loan list, shown until the timeline has loaded. */
     currentStatus?: string | null;
@@ -101,7 +102,7 @@ interface LifecycleTimelineProps {
 }
 
 /** Lifecycle history of one application, oldest first, with the current status as a badge. */
-export function LifecycleTimeline({ applicationId, currentStatus, request, revision }: LifecycleTimelineProps) {
+export function LifecycleTimeline({ applicationId, currentStatus, request, revision, reviewSubmitted = true }: LifecycleTimelineProps) {
     const [state, setState] = useState<LoadState>({ kind: "loading" });
     const [attempt, setAttempt] = useState(0);
 
@@ -127,15 +128,27 @@ export function LifecycleTimeline({ applicationId, currentStatus, request, revis
     }, [applicationId, request, attempt, revision, currentStatus]);
 
     const status = (state.kind === "ready" && state.data.lifecycle_status) || currentStatus;
+    const collecting = !reviewSubmitted && (!status || ["SUBMITTED", "PENDING_REVIEW", "DOCUMENTS_REQUIRED"].includes(status));
+    const events = state.kind === "ready" ? state.data.events : [];
+    // Initial review placeholders can precede the customer's actual submission.
+    const history = events.filter((event, index) => {
+        if (collecting && event.to_status === "PENDING_REVIEW") return false;
+        const prior = events[index - 1];
+        return !prior || prior.to_status !== event.to_status || prior.reason !== event.reason ||
+            prior.occurred_at !== event.occurred_at || prior.actor_type !== event.actor_type ||
+            prior.event_type !== event.event_type || prior.from_status !== event.from_status;
+    });
 
     return (
-        <div className="p-4 bg-gray-800/50 rounded-xl border border-white/5">
+        <div className="min-w-0 rounded-2xl border border-slate-700 bg-slate-900 p-4 sm:p-5 [overflow-wrap:anywhere]">
             <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
-                <div className="flex items-center gap-2 text-sm text-gray-400">
-                    <History className="w-4 h-4" />
-                    Application Timeline
+                <div className="flex items-center gap-2 text-lg font-semibold text-white">
+                    <History className="w-5 h-5 text-teal-300" />
+                    Application timeline
                 </div>
-                {status && <LifecycleStatusBadge status={status} />}
+                {collecting && status !== "DOCUMENTS_REQUIRED" ? (
+                    <span className="rounded-full bg-amber-400/10 px-3 py-1 text-xs font-medium text-amber-200">Awaiting your submission</span>
+                ) : status && <LifecycleStatusBadge status={status} />}
             </div>
 
             {state.kind === "loading" && (
@@ -162,14 +175,14 @@ export function LifecycleTimeline({ applicationId, currentStatus, request, revis
                 </div>
             )}
 
-            {state.kind === "ready" && state.data.events.length === 0 && (
+            {state.kind === "ready" && history.length === 0 && (
                 <p className="text-sm text-gray-400">No status changes have been recorded for this application yet.</p>
             )}
 
-            {state.kind === "ready" && state.data.events.length > 0 && (
+            {state.kind === "ready" && history.length > 0 && (
                 <ol>
-                    {state.data.events.map((event, index) => {
-                        const last = index === state.data.events.length - 1;
+                    {history.map((event, index) => {
+                        const last = index === history.length - 1;
                         return (
                             <li key={`${index}-${event.occurred_at}-${event.to_status}`} className="flex gap-3">
                                 <div className="flex flex-col items-center" aria-hidden="true">
@@ -178,8 +191,10 @@ export function LifecycleTimeline({ applicationId, currentStatus, request, revis
                                 </div>
                                 <div className={`flex-1 min-w-0 ${last ? "" : "pb-4"}`}>
                                     <div className="flex flex-wrap items-center gap-2">
-                                        <LifecycleStatusBadge status={event.to_status} />
-                                        <span className="text-xs text-gray-500">{ACTOR_LABELS[event.actor_type] ?? event.actor_type}</span>
+                                        {collecting && event.to_status === "SUBMITTED"
+                                            ? <span className="font-medium text-slate-200">Application saved</span>
+                                            : <LifecycleStatusBadge status={event.to_status} />}
+                                        <span className="text-xs text-slate-400">{ACTOR_LABELS[event.actor_type] ?? event.actor_type}</span>
                                     </div>
                                     <time dateTime={event.occurred_at ?? undefined} className="block text-xs text-gray-400 mt-1">
                                         {formatTime(event.occurred_at)}

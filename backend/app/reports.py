@@ -14,6 +14,7 @@ expires or is revoked.
 
 from __future__ import annotations
 
+from app.services.assessment_view import assessed_terms, current_prediction
 from app.services import pdf_client
 import hashlib
 import secrets
@@ -117,6 +118,7 @@ def _masked(value):
 
 
 def _applicant(application) -> ReportApplicant:
+    amount, months = assessed_terms(application)
     user = application.user
     address = ", ".join(filter(None, [user.city, user.state]))
     return ReportApplicant(
@@ -131,16 +133,17 @@ def _applicant(application) -> ReportApplicant:
         address=address or None,
         pan_number=None,
         kyc_verified=user.kyc_verified,
-        loan_amount=application.loan_amount,
+        loan_amount=amount,
         monthly_income=application.monthly_income,
         loan_purpose=application.loan_purpose,
         employment_status=application.employment_status,
-        loan_duration=application.loan_duration,
+        loan_duration=months,
     )
 
 
 def _analysis(application) -> dict:
-    prediction = application.prediction
+    amount, months = assessed_terms(application)
+    prediction = current_prediction(application, application.prediction)
     monthly_income = application.monthly_income
     monthly_debt = application.monthly_debt_payments
     emi = prediction.emi
@@ -189,8 +192,9 @@ def _analysis(application) -> dict:
         "decision_reason": prediction.decision_reason,
         "approval_probability": probability,
         "loan_details": {
-            "amount": application.loan_amount,
-            "duration_years": application.loan_duration / 12 if application.loan_duration else None,
+            "amount": amount,
+            "duration_months": months,
+            "duration_years": months / 12 if months else None,
         },
         "loan_purpose": application.loan_purpose,
         "interest_rate": {"annual": prediction.interest_rate},

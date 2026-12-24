@@ -34,9 +34,13 @@ def _status(row, today):
     return row.payment_status
 
 
-def _require_simulation():
+def _simulation_enabled():
     from app.core.runtime import settings
-    if settings.environment not in ("development", "test"):
+    return settings.environment in ("development", "test")
+
+
+def _require_simulation():
+    if not _simulation_enabled():
         raise HTTPException(403, "Simulated settlement is disabled in production")
 
 
@@ -51,12 +55,15 @@ async def get_my_repayments(
     query = (
         select(models.Repayment)
         .join(models.LoanApplication)
-        .where(models.LoanApplication.user_id == user.id)
+        .where(models.LoanApplication.user_id == user.id,
+               models.LoanApplication.lifecycle_status.in_(lifecycle.DISBURSED_STAGES))
         .order_by(models.Repayment.due_date.desc())
     )
     result = await db.execute(query)
     repayments = result.scalars().all()
 
+    from app.services.payments import enabled
+    sandbox_servicing = enabled()
     today = _today()
     return [{
         "id": str(r.id),
@@ -65,6 +72,8 @@ async def get_my_repayments(
         "due_date": r.due_date.isoformat(),
         "emi_amount": r.emi_amount,
         "payment_status": _status(r, today),
+        "simulation_enabled": _simulation_enabled(),
+        "sandbox_servicing": sandbox_servicing,
         "payment_date": r.payment_date.isoformat() if r.payment_date else None,
         "payment_amount": r.payment_amount,
         "payment_reference": r.payment_reference,
@@ -313,12 +322,20 @@ async def initiate_payment(
     await db.refresh(application, with_for_update=True)
     if application.user_id != user.id:
         raise HTTPException(409, "Application owner changed")
+    from app.services.offers import unreserved
+    await unreserved(db, application)
     evaluation = await payout.evaluate(db, application, lock=True)
     if not evaluation.can_disburse:
         raise payout.DisbursementBlocked(evaluation)
     method = payment_method.lower()
     if method not in ("razorpay", "stripe"):
         raise HTTPException(400, "Method must be 'razorpay' or 'stripe'")
+    if method == "razorpay":
+        configured = (settings.razorpay_key_id or "").startswith("rzp_test_") and settings.razorpay_key_secret
+    else:
+        configured = (settings.stripe_secret_key or "").startswith("sk_test_")
+    if not configured:
+        raise HTTPException(503, "Configure sandbox credentials before reserving a test payment")
     amount = evaluation.terms.net_amount
     customer_name = f"{user.first_name or ''} {user.last_name or ''}".strip() or "Customer"
     email, phone = user.email or "test@example.com", user.mobile_number or "9999999999"

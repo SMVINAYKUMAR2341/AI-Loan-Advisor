@@ -6,12 +6,12 @@ from app import lifecycle, models
 from app.core.errors import APIException
 
 
-async def verify_kyc_eligibility(application_id: str, user_id, db: AsyncSession, *, allow_disbursed: bool = False):
+async def verify_kyc_eligibility(application_id: str, user_id, db: AsyncSession, *, allow_collection: bool = False, allow_disbursed: bool = False):
     """
     Check if KYC is allowed for this loan application.
     Returns (application, prediction, kyc_tracking) or raises 403.
 
-    KYC writes need an approved stage up to AGREEMENT_SIGNED. The KYC reads pass
+    Only document and bank routes opt into pre-approval collection. The KYC reads pass
     ``allow_disbursed=True`` so that the customer keeps them after the payout
     (DISBURSED, REPAYING and CLOSED; bugfix 2.31).
     """
@@ -47,7 +47,8 @@ async def verify_kyc_eligibility(application_id: str, user_id, db: AsyncSession,
     # and for the reads also a disbursed one (DISBURSED, REPAYING, CLOSED)
     loan_status = lifecycle.decision_for(application.lifecycle_status, application.lifecycle_status)
     allowed = (lifecycle.APPROVED, lifecycle.DISBURSED) if allow_disbursed else (lifecycle.APPROVED,)
-    if loan_status not in allowed:
+    from app.services.review_scope import collecting
+    if loan_status not in allowed and not (allow_collection and collecting(application)):
         raise HTTPException(
             status_code=403,
             detail=f"KYC not available. Loan status: {loan_status}. Only APPROVED loans can proceed to KYC."

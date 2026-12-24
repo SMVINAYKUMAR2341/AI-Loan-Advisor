@@ -1,6 +1,8 @@
 """Independent PostgreSQL reporting and recovery drills. Uses libpq services."""
 import argparse
 import hashlib
+import json
+from contextlib import closing
 import os
 from pathlib import Path
 import subprocess
@@ -15,7 +17,6 @@ def connect(service, **kwargs):
 
 
 def refresh(source, target):
-    from contextlib import closing
     with closing(connect(source)) as src, closing(connect(target)) as dst:
         src.set_session(readonly=True)
         with dst, dst.cursor() as out, src.cursor() as inp:
@@ -66,11 +67,49 @@ def digest(path):
     return h.hexdigest()
 
 
+FINANCIAL_TABLES = {
+    "loan_applications": "id",
+    "disbursements": "id",
+    "repayments": "id",
+    "repayment_receipts": "repayment_id",
+    "sandbox_payment_attempts": "id",
+    "sandbox_payment_events": "event_id",
+    "sandbox_ledger_entries": "event_id",
+}
+
+
+def financial_manifest(db):
+    """Stream full rows in stable key order without storing customer data."""
+    with db.cursor() as cur:
+        cur.execute("SET LOCAL TIME ZONE 'UTC'; SET LOCAL DateStyle = 'ISO, YMD'")
+        cur.execute("SET LOCAL extra_float_digits = 3")
+    result = {}
+    for table, key in FINANCIAL_TABLES.items():
+        h = hashlib.sha256()
+        count = 0
+        with db.cursor(name="financial_rows") as rows:
+            rows.execute(sql.SQL(
+                'SELECT to_jsonb(t)::text FROM public.{} t ORDER BY {}::text COLLATE "C"'
+            ).format(sql.Identifier(table), sql.Identifier(key)))
+            for (row,) in rows:
+                h.update(row.encode("utf-8") + b"\n")
+                count += 1
+        result[table] = {"rows": count, "sha256": h.hexdigest()}
+    return result
+
+
 def backup(service, folder):
     folder.mkdir(mode=0o700)
     archive = folder / "database.dump"
-    run(service, "pg_dump", "-w", "-Fc", "-f", str(archive))
+    with closing(connect(service)) as db:
+        db.set_session(isolation_level="REPEATABLE READ", readonly=True)
+        with db.cursor() as cur:
+            cur.execute("SELECT pg_export_snapshot()")
+            snapshot, = cur.fetchone()
+        run(service, "pg_dump", "-w", "-Fc", "--snapshot", snapshot, "-f", str(archive))
+        manifest = financial_manifest(db)
     run(service, "pg_restore", "--list", str(archive))
+    (folder / "financial.json").write_text(json.dumps(manifest), encoding="ascii")
     (folder / "SHA256").write_text(digest(archive), encoding="ascii")
     print("Backup complete")
 
@@ -79,6 +118,10 @@ def verify(service, folder):
     archive = folder / "database.dump"
     if (folder / "SHA256").read_text(encoding="ascii").strip() != digest(archive):
         raise ValueError("Backup checksum mismatch")
+    manifest = folder / "financial.json"
+    if not manifest.is_file():
+        raise ValueError("Missing financial manifest. A new backup is required for full verification.")
+    expected = json.loads(manifest.read_text(encoding="ascii"))
     name = "dr_check_" + uuid.uuid4().hex
     admin = connect(service)
     try:
@@ -98,6 +141,24 @@ def verify(service, folder):
                         total, statuses, dates, _ = check.fetchone()
                         if total != statuses or total != dates:
                             raise ValueError("Incomplete application metadata")
+                        check.execute("""
+                            SELECT EXISTS (
+                                SELECT FROM public.sandbox_ledger_entries l
+                                LEFT JOIN public.sandbox_payment_events e ON e.event_id = l.event_id
+                                LEFT JOIN public.sandbox_payment_attempts a ON a.id = l.attempt_id
+                                WHERE e.event_id IS NULL OR a.id IS NULL
+                                   OR e.attempt_id IS DISTINCT FROM l.attempt_id
+                                   OR l.amount_paise IS DISTINCT FROM e.amount_paise
+                                   OR l.amount_paise IS DISTINCT FROM a.amount_paise
+                                   OR l.amount_paise <= 0 OR l.debit = l.credit
+                                   OR e.status NOT IN ('SUCCESS', 'REVERSED')
+                            )
+                        """)
+                        if check.fetchone()[0]:
+                            raise ValueError("Inconsistent financial ledger")
+                    actual = financial_manifest(db)
+                    if actual != expected:
+                        raise ValueError("Restored financial data differs from backup snapshot")
                 finally:
                     db.close()
             finally:

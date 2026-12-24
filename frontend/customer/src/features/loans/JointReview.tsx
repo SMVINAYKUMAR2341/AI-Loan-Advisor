@@ -1,4 +1,5 @@
 import { guardAction } from "../../../../shared/actionGate";
+import { ParticipantMobile, validMobile } from "./ParticipantMobile";
 import { useRef as useActionRef } from "react";
 import { useEffect, useState } from "react";
 
@@ -84,11 +85,10 @@ export function JointReview({applicationId, request}: Props) {
                 button(r.id,"WITHDRAW","Withdraw")}
         </div>)}
         {applicationId && canInvite && <div>
-            <input type="tel" className="p-2 rounded bg-gray-800 w-full" placeholder="Registered mobile including country code if used"
-                aria-label="Co-borrower registered mobile" value={mobile} maxLength={15}
-                onChange={e => {setMobile(e.target.value); setConfirmed({});}}/>
+            <ParticipantMobile label="Co-borrower registered mobile" value={mobile}
+                onChange={value => {setMobile(value); setConfirmed({});}}/>
             {consent(applicationId,"I have permission to invite this person and share my application reference and amount with their account.")}
-            {button(applicationId,"INVITE","Send invitation",!confirmed[applicationId] || !/^\+?\d{10,15}$/.test(mobile))}
+            {button(applicationId,"INVITE","Send invitation",!confirmed[applicationId] || !validMobile(mobile))}
         </div>}
     </section>;
 }

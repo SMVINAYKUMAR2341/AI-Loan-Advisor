@@ -1,7 +1,10 @@
-import { useEffect, useRef, useState } from "react";
-import { money } from "./planning";
+import { ReportActions } from "../../../../shared/ReportActions";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
+import type { ResultData } from "./PredictionCharts";
+const PredictionCharts = lazy(() => import("./PredictionCharts"));
 
-interface Analysis {
+
+interface Analysis extends ResultData {
   created_at: string;
   reference: string;
   amount: number;
@@ -13,35 +16,40 @@ interface Analysis {
   joint: boolean;
   rules_only: boolean;
   budget: { emi_to_income_ratio: number; foir: number; remaining: number } | null;
+  approval_probability?: number | null;
+  decision?: string;
+  decision_reason?: string;
+  credit_score?: { score: number | null; rating: string | null };
+  risk?: Record<string, number | null>;
+  explanations?: Array<{ factor?: string; impact?: string; description?: string }>;
 }
 
-export function ApplicationAnalysis({ id, request, download }: {
+export function ApplicationAnalysis({ id, request, decision, submitted, onApply, onNext, nextLabel }: {
+  onApply?: () => void; onNext?: () => void; nextLabel?: string;
+  decision?: string; submitted?: boolean;
   id: string;
   request: (path: string, init?: RequestInit) => Promise<Response>;
-  download: (file: Blob, name: string) => void;
 }) {
   const [data, setData] = useState<Analysis | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const pending = useRef<AbortController>();
-  useEffect(()=>()=>pending.current?.abort(), []);
-  async function load(pdf = false) {
+  useEffect(() => {
+    void load();
+    return () => pending.current?.abort();
+  }, [id]);
+  async function load() {
     const controller = new AbortController();
     pending.current = controller;
     setLoading(true);
     setError("");
     try {
-      const res = await request("/loan-application/" + encodeURIComponent(id) + "/analysis" + (pdf ? "?pdf=true" : ""),
+      const res = await request("/loan-application/" + encodeURIComponent(id) + "/analysis?explain=true",
         { signal: controller.signal, cache: "no-store" });
       if (!res.ok) throw new Error(res.status === 401 ? "Please sign in again." :
         res.status === 404 ? "No estimate is available for this application." : "Unable to load your report. Try again.");
-      if (pdf) {
-        const file = await res.blob();
-        if (!controller.signal.aborted) download(file, "Estimate-" + id.slice(0,8) + ".pdf");
-      } else {
-        const snapshot = await res.json();
-        if (!controller.signal.aborted) setData(snapshot);
-      }
+      const snapshot = await res.json();
+      if (!controller.signal.aborted) setData(snapshot);
     } catch (e) {
       if (!controller.signal.aborted) setError(e instanceof Error ? e.message : "Unable to load estimate.");
     } finally {
@@ -49,29 +57,32 @@ export function ApplicationAnalysis({ id, request, download }: {
     }
   }
 
-  const rows: [string, string][] = data ? [
-    ["Requested amount", money(data.amount)],["Term", data.months + " months"],
-    ["Estimated annual rate", data.rate + "%"],["Estimated monthly EMI",money(data.emi)],
-    ["Total interest",money(data.total_interest)],["Total repayment",money(data.total_repayment)],
-  ] : [];
-  if (data?.budget) rows.push(["New EMI / income",data.budget.emi_to_income_ratio + "%"],
-    ["All debt payments / income", data.budget.foir + "%"],["Before living costs",money(data.budget.remaining)]);
-
-  return <div className="space-y-3 rounded-xl border border-teal-600/40 bg-teal-950/20 p-4 text-gray-200">
-    <button type="button" aria-expanded={!!data} disabled={loading} className="text-teal-300 font-semibold hover:underline"
-      onClick={()=>{ if (data) { setData(null); setError(""); } else load(); }}>
-      {loading ? "Loading…" : data ? "Hide estimate & report" : "View estimate & report"}
-    </button>
-    {error && <p className="text-red-300" role="alert">{error}</p>}
+  return <div className="space-y-5 text-gray-200">
+    {loading && <p role="status">Loading assessment…</p>}
+    {error && <p className="text-red-300" role="alert">{error} <button onClick={()=>load()}>Retry</button></p>}
     {data && <>
-      <p className="text-sm">Estimate at submission · {new Date(data.created_at).toLocaleDateString("en-IN")}</p>
-      <dl>{rows.map(([label,value])=><div className="flex justify-between gap-3 border-t border-white/10 py-2" key={label}>
-        <dt>{label}</dt><dd className="font-medium text-white">{value}</dd>
-      </div>)}</dl>
-      {data.joint && <p>Uses the primary applicant’s figures only. A joint request needs separate verification.</p>}
+      {data.analysis?.approval_probability != null && data.budget ?
+        <Suspense fallback={<p>Loading charts…</p>}><PredictionCharts data={data} decision={decision} submitted={submitted}/></Suspense> :
+        <p>ML score unavailable for this application.</p>}
+      {onNext && <section className="next-loan">
+        <h3>Next Steps</h3>
+        <ul>
+          {!submitted && <li>Upload supporting documents and complete any participant or collateral requirements.</li>}
+          <li>Complete KYC verification with identity and address proof.</li>
+          <li>Confirm your bank account details.</li>
+          <li>Review and sign the loan agreement once available.</li>
+        </ul>
+        <button type="button" onClick={onNext}>{nextLabel}</button>
+      </section>}
+      <section aria-label="Loan assessment report">
+        <ReportActions onApply={onApply} key={"ReportActions:" + id} reference={id}
+
+        load={signal => request("/loan-application/" + encodeURIComponent(id) + "/report", { signal, cache: "no-store" })}
+
+        qrLoad={() => request("/loan-application/" + encodeURIComponent(id) + "/report-qr", { cache: "no-store" })} />
+
+      </section>
       {data.rules_only && <p>Model unavailable at submission. Figures use calculation rules only.</p>}
-      <p className="text-sm text-gray-300">Illustration only. Fees and taxes excluded. See your lender documents for any final offer.</p>
-      <button type="button" disabled={loading} onClick={()=>load(true)} className="rounded-lg bg-teal-300 px-4 py-2 font-semibold text-slate-950">Download private PDF</button>
     </>}
   </div>;
 }

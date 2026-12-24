@@ -113,15 +113,50 @@ class Compact(Agreement):
                              preserveAspectRatio=True,mask="auto")
             self.text(x+7,self.y+93,stamp[:19].replace("T"," ")+" UTC",9,"m",K)
 
-    def annexures(self, items):
+    def gallery(self, files):
+        from app.kyc.content import PDF_LOCK, check_page
+        import pypdfium2 as pdfium
+        from PIL import Image, ImageOps
+        self.section("Document previews", "Borrower copies", "uploads")
+        self.para("First-page previews of up to nine uploads. Open Attachments for all originals.", 10)
+        cols = 2 if len(files) <= 6 else 3
+        width = (R-L)/cols
+        height = 550 / max(2, min(3,(len(files)+cols-1)//cols))
+        for i,(name,label,mime,raw) in enumerate(files[:9]):
+            x, y = L + i%cols*width, 210 + i//cols*height
+            self.text(x,y,wrap(label.replace("_"," "),width-6,9,"b")[0],9,"b",K)
+            try:
+                if mime == "application/pdf":
+                    with PDF_LOCK, pdfium.PdfDocument(raw) as pdf:
+                        size = pdf.get_page_size(0)
+                        check_page(*size)
+                        page = pdf[0]
+                        bitmap = page.render(scale=900/max(size))
+                        try:
+                            image = bitmap.to_pil().copy()
+                        finally:
+                            bitmap.close()
+                            page.close()
+                else:
+                    with Image.open(BytesIO(raw), formats=["PNG","JPEG"]) as src:
+                        if src.width * src.height > 20_000_000:
+                            raise ValueError
+                        src.thumbnail((900,900))
+                        image = ImageOps.exif_transpose(src)
+                self.c.drawImage(ImageReader(image),x,H-y-height+18,width-10,height-28,
+                                 preserveAspectRatio=True,mask="auto")
+            except (ValueError, OSError, pdfium.PdfiumError):
+                self.text(x,y+24,"Open original attachment",9,"m",T)
+
+    def annexures(self, items, pages=6):
         # Keep participant and asset data in view first. Large schedules and
         # registers remain searchable in full in the embedded annexure.
         if len(items) <= 16:
-            return self.blocks(items,6,"Annexure")
+            return self.blocks(items,pages,"Annexure")
         filename = "complete-annexures.txt"
         full = "\n\n".join(f"{n:02}   " + "\n\n".join(parts) for n,parts in items)
         self.extra.append((filename,"All annexures","text/plain",full.encode("utf-8")))
-        captions = ("Guarantee and surety", "Joint repayment", "Collateral schedule",
+        captions = ("Borrower profile", "Application details", "Guarantee and surety", "Joint repayment", "Collateral schedule",
                     "Custody record", "Metal assay", "Owner", "Asset owner", "Security provider")
         focus = [x for x in items if x[1][0].startswith(captions)]
         remaining = [x for x in items if x not in focus]
@@ -138,7 +173,7 @@ class Compact(Agreement):
             f"All {len(items)} annexures, including the verified attachment register and reference forms, "
             f"are in {filename}. Open Attachments to review the complete record.\n{listing}",
             "Read the complete annexures and verify each attached document before signing.")))
-        self.blocks(selected,6,"Annexure")
+        self.blocks(selected,pages,"Annexure")
 
     def schedule(self, schedules):
         self.section("Amortization (INR)", "Repayment schedule", f"s{schedules[0][0]}")
@@ -210,7 +245,12 @@ def render(a, signature, files, counter):
                 p.para(line,12)
         p.para(review,11)
         p.schedule(schedules)
-        p.annexures(annexes)
+        previews = [f for f in files if f[2] in ("image/png","image/jpeg","application/pdf")]
+        previews.sort(key=lambda f: ("PAN" not in f[0], not f[0].startswith("KYC-")))
+        annexes.sort(key=lambda item: item[1][0] not in ("Borrower profile","Application details"))
+        p.annexures(annexes, 5 if previews else 6)
+        if previews:
+            p.gallery(previews)
         p.embed([x for x in files if x[2]!="inline/signature"] + p.extra)
         p.cover(None,None,None,str(a.id),True)
         if p.count != 30:

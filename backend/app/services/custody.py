@@ -108,12 +108,16 @@ def before_final(d):
     for key, a in d["assets"].items():
         if not physical(a):
             continue
+        items = [x for x in c["items"].values() if x["asset"] == key]
+        # A verified digital file is sufficient unless the officer requested
+        # originals or the pledged item itself must be held by the bank.
+        if not items and a["kind"] not in METALS:
+            continue
         if key not in c["inspections"]:
             missing.append(a["kind"] + " inspection")
-        items = [x for x in c["items"].values() if x["asset"] == key]
         if not items or any(not x.get("received") for x in items):
             missing.append(a["kind"] + " original verification")
-        if a["kind"] in PROPERTY | METALS and not any(x.get("retained") for x in items):
+        if a["kind"] in METALS and not any(x.get("retained") for x in items):
             missing.append(a["kind"] + " custody")
         if any(
             x.get("retained") and (not x.get("accepted") or x.get("incident_open") or x.get("returned"))
@@ -247,6 +251,11 @@ async def apply(db, loan, d, b, staff, actor, attach):
             "Visits open on a branch request, preliminary approval or closure",
         )
         v = visit(c, k)
+        if not staff and not closed and action in ("Book", "Reschedule", "Confirm"):
+            requested = any(not item.get("checked") for item in c.get("originals", {}).values())
+            requested = requested or any(not item.get("received") for item in c["items"].values())
+            require(requested or (action != "Book" and v and v["status"] in ("Confirmed", "Proposed")),
+                    "Wait for the bank to request originals or propose a visit.")
         if action in ("Book", "Reschedule"):
             require(branch and branch.active and b.when and b.when.tzinfo, "Select a branch and time")
             slot = b.when.astimezone(IST)

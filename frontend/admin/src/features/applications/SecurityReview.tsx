@@ -184,6 +184,8 @@ export function SecurityReview({ id }: { id: string }) {
           <summary>
             {roleName(key, p, d)} · {p.name || (p.declined ? "Declined" : p.invited ? "Invited" : "Pending")}
           </summary>
+          {p.invited && <p>{p.guest ? "Guest · SMS verification" : "Registered account"} · {p.entry === "prefill" ? "Applicant-assisted" : "Self entry"}</p>}
+          {p.sharing_declined && <p className="text-amber-300">Agreement sharing declined</p>}
           <p>{p.details}</p>
           {p.employment && <p className="break-words">Employment · {p.employment}</p>}
           {p.aadhaar_last4 && <p>Aadhaar · •••• •••• {p.aadhaar_last4.slice(-4)}</p>}

@@ -23,15 +23,25 @@ export function hasIndependentSigning(version?: string) {
   return version === "v4.0" || version === "v4.1" || version === "v4.2" || version === "v4.3";
 }
 
-type Props = { agreement?: boolean; reference: string; load: (signal: AbortSignal) => Promise<Response> };
+type Props = { onPrepared?: () => void; onApply?: () => void; agreement?: boolean; reference: string; load: (signal: AbortSignal) => Promise<Response>; qrLoad?: () => Promise<Response> };
 
-export function ReportActions({ reference, load, agreement = false }: Props) {
+export function ReportActions({ onPrepared, onApply, reference, load, agreement = false, qrLoad }: Props) {
   const kind = agreement ? "agreement" : "report";
   const dialog = useRef<HTMLDialogElement>(null);
   const session = useRef<AbortController>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [qr, setQr] = useState<string>();
+  const [generatingQr, setGeneratingQr] = useState(false);
+  const [qrImage, setQrImage] = useState<Blob>();
+  useEffect(() => {
+    if (!qrImage) { setQr(undefined); return; }
+    const url = URL.createObjectURL(qrImage);
+    setQr(url);
+    return () => URL.revokeObjectURL(url);
+  }, [qrImage]);
   const [file, setFile] = useState<Blob>();
+  const [nativePreview, setNativePreview] = useState<string>();
   const [doc, setDoc] = useState<PDFDocumentProxy>();
   const [title, setTitle] = useState("Loan Assessment Report");
   const filename = (agreement ? "Loan_Agreement_" : "Loan_Report_") + reference.replace(/[^a-z0-9_-]/gi, "_") + ".pdf";
@@ -42,6 +52,8 @@ export function ReportActions({ reference, load, agreement = false }: Props) {
     setDoc(undefined);
     setTitle("Loan Assessment Report");
     setFile(undefined);
+    if (nativePreview) URL.revokeObjectURL(nativePreview);
+    setNativePreview(undefined);
     setError("");
     setBusy(false);
     dialog.current?.close();
@@ -52,6 +64,7 @@ export function ReportActions({ reference, load, agreement = false }: Props) {
     const { signal } = controller;
     setError("");
     setBusy(true);
+    let fallbackUrl = "";
     if (preview && !dialog.current?.open) dialog.current?.showModal();
     let message = (agreement ? "Agreement" : "Report") + " unavailable. Check your session and try again.";
     try {
@@ -69,8 +82,12 @@ export function ReportActions({ reference, load, agreement = false }: Props) {
         }
       }
       if (signal.aborted) return;
+      onPrepared?.();
       if (!preview) return save(blob, filename);
       setFile(blob);
+      const nativeUrl = URL.createObjectURL(blob);
+      fallbackUrl = nativeUrl;
+      setNativePreview(nativeUrl);
       message = "Preview unavailable. You can still download the PDF.";
       const [pdf, data] = await Promise.all([engine(), blob.arrayBuffer()]);
       if (signal.aborted) return;
@@ -84,14 +101,43 @@ export function ReportActions({ reference, load, agreement = false }: Props) {
         if (label && !signal.aborted) setTitle(label);
       }
     } catch {
-      if (!signal.aborted) setError(message);
+      if (!signal.aborted && !(preview && fallbackUrl)) setError(message);
     } finally {
       if (!signal.aborted) setBusy(false);
     }
   }
-  return <div className="la-actions">
-    <button type="button" disabled={busy} onClick={() => open(true)}>Preview {kind}</button>
-    <button type="button" disabled={busy} onClick={() => open(false)}>{busy ? "Preparing…" : agreement ? "Download Agreement" : "Download Report"}</button>
+  const [expiry, setExpiry] = useState("");
+  async function openQr() {
+    if (!qrLoad || generatingQr) return;
+    setError("");
+    setGeneratingQr(true);
+    try {
+      const response = await qrLoad();
+      if (!response.ok) throw Error();
+      const until = Date.parse(response.headers.get("X-Token-Expiry") || "");
+      setExpiry(Number.isFinite(until) ? new Date(until).toLocaleTimeString([], {hour:"2-digit",minute:"2-digit"}) : "");
+      setQrImage(await response.blob());
+    } catch { setError("The report QR code is unavailable right now."); }
+    finally { setGeneratingQr(false); }
+  }
+  return <div className={qrLoad ? "la-actions report-mobile" : "la-actions"}>
+    {onApply && <button type="button" onClick={onApply}>Apply Again</button>}
+    <button type="button" disabled={busy} onClick={() => open(true)}>{onPrepared ? "Review loan agreement" : "Preview " + kind}</button>
+    <button type="button" className="download-action" disabled={busy} onClick={() => open(false)}>{busy ? "Preparing…" : agreement ? "Download Agreement" : "Download Report"}</button>
+    {qrLoad && <section className="mobile-share">
+      <div className="share-heading">
+        <div><strong>Scan to Verify on Mobile</strong><small>Check your report on another device</small></div>
+        {!qr && <button type="button" disabled={busy || generatingQr} onClick={openQr}>{generatingQr ? "Generating…" : "＋ Generate QR Code"}</button>}
+      </div>
+      {qr ? <div className="share-code">
+        <img src={qr} alt="Report verification QR code"/>
+        <strong>Scan with your phone’s camera</strong>
+        <small>{expiry ? "Link expires at " + expiry : "Link valid for up to 15 minutes"}</small>
+        <button type="button" onClick={() => setQrImage(undefined)}>Hide QR Code</button>
+      </div> : <div className="share-info"><strong>Cross-Device Access</strong>
+        <ul><li>Scan the QR code with your phone’s camera.</li><li>Verify the report without signing in. Use Download Report above to save the PDF.</li><li>The verification link lasts up to 15 minutes.</li></ul>
+      </div>}
+    </section>}
     {error && !dialog.current?.open && <span role="alert">{error}</span>}
     <dialog ref={dialog} aria-label={agreement ? "Loan agreement" : "Loan assessment report"} onCancel={e => {e.preventDefault(); close();}}
       onKeyDown={e => e.stopPropagation()} className="la-report">
@@ -103,7 +149,9 @@ export function ReportActions({ reference, load, agreement = false }: Props) {
         </header>
         {busy && <div role="status"><progress /> Preparing {kind}…</div>}
         {error && <div role="alert">{error} <button type="button" onClick={() => open(true)}>Retry</button></div>}
-        {doc && <Reader doc={doc} agreement={agreement}/>}
+        {doc ? <Reader doc={doc} agreement={agreement}/> : nativePreview && (
+          <iframe className="w-full min-h-[70vh] bg-white" title={agreement ? "Loan agreement PDF" : "Loan report PDF"} src={nativePreview} />
+        )}
       </div>
     </dialog>
   </div>;

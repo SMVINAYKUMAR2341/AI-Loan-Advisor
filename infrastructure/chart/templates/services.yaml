@@ -121,7 +121,11 @@ apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata: { name: {{ $name }} }
 spec:
+  {{- if eq (int $min) 1 }}
+  minAvailable: 1
+  {{- else }}
   maxUnavailable: 1
+  {{- end }}
   selector:
     matchLabels: { app: {{ $name }} }
 {{- end }}

@@ -10,6 +10,7 @@ export default defineConfig(({ mode }) => ({
     fs: { allow: [__dirname, path.resolve(__dirname, "../shared")] },
     host: "0.0.0.0",
     port: 8080,
+    watch: { ignored: ["**/dist/**"] },
     proxy: viteApiProxy(loadEnv(mode, __dirname, "VITE_API_URL").VITE_API_URL),
     allowedHosts: (loadEnv(mode, __dirname, "DEV_TUNNEL_HOST").DEV_TUNNEL_HOST || "").split(",").map(host => host.trim()).filter(Boolean),
   },

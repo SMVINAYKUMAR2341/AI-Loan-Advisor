@@ -59,7 +59,8 @@ async def recompute_kyc_status(
         required_codes,
     )
     missing_docs = _missing_required_doc_types(documents, required_codes)
-    bank_ok = bool(bank and bank.is_verified and not bank.requires_reentry)
+    from app.kyc.bank_review import bank_verified
+    bank_ok = await bank_verified(db, bank)
     agreement_ok = bool(agreement and (agreement.status or "").upper() == "SIGNED")
 
     missing: list[str] = []

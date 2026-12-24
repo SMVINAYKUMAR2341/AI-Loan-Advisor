@@ -105,10 +105,8 @@ async def invite(application_id: UUID, body: Invite, user=Depends(auth.get_curre
         prior.status = "EXPIRED"
         prior.updated_at = now
         await db.flush()
-    recipient = await db.scalar(select(User.id).where(User.mobile_number == body.mobile,
-                                                      User.is_active.is_(True), User.id != user.id))
-    if recipient is None:
-        raise HTTPException(400, "Cannot invite this account. Confirm the exact registered number.")
+    from app.services.participant_guest import registered_recipient
+    recipient = await registered_recipient(db, body.mobile, user)
     row = Invitation(application_id=loan.id, recipient_id=recipient, created_at=now, updated_at=now,
                      changed_by=user.id, expires_at=now + timedelta(days=7), status="PENDING")
     db.add(row)

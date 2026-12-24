@@ -1,6 +1,6 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { SignaturePad } from "../kyc/SignaturePad";
-import { downloadInstrument, requestOK, type Requester, type Checklist, type Instrument } from "../../../../shared/instruments";
+import { saveChecked, downloadInstrument, requestOK, type Requester, type Checklist, type Instrument } from "../../../../shared/instruments";
 
 const primary = "rounded-lg bg-teal-300 px-4 py-2 text-slate-950 font-semibold disabled:opacity-50";
 const field = "block w-full bg-slate-950 rounded-lg border border-slate-600 p-2 mt-1";
@@ -59,7 +59,6 @@ export function Instruments({ id, request, onRefresh }: { id: string; request: R
   return <section aria-label="Separate documents" className="space-y-3 rounded-xl bg-slate-900 p-4 border border-slate-700 text-left text-sm text-slate-200">
     <div className="flex items-center justify-between gap-3">
       <h4 className="text-lg font-semibold">Separate documents</h4>
-      <button type="button" className="text-teal-300" disabled={busy} onClick={() => { void run(); onRefresh?.(); }}>Refresh</button>
     </div>
     {message && <p role="status" className="text-amber-200">{message}</p>}
     {data && !data.issued && <p>Borrower signed. The lender must countersign section 21 and confirm any separate requirements.</p>}
@@ -83,5 +82,108 @@ export function Instruments({ id, request, onRefresh }: { id: string; request: R
         </>}
       </>}
     </article>)}
+  </section>;
+}
+
+
+export function GuestGuarantee({ request, session }: { request: Requester; session: string }) {
+  const [data, setData] = useState<Checklist>();
+  const [pdf, setPdf] = useState<Blob>();
+  const [preview, setPreview] = useState("");
+  const [ink, setInk] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [signed, setSigned] = useState(false);
+  const pending = useRef(false);
+  const item = data?.entries.find(entry => entry.kind === "guarantee");
+  const post = (action: "list" | "pdf" | "sign", body = {}) =>
+    requestOK(request, "/guest/instruments/" + action, { session, ...body });
+
+  useEffect(() => {
+    if (!pdf) return;
+    const url = URL.createObjectURL(pdf);
+    setPreview(url);
+    return () => URL.revokeObjectURL(url);
+  }, [pdf]);
+
+  async function run(task: () => Promise<void>) {
+    if (pending.current) return;
+    pending.current = true;
+    setBusy(true);
+    setError("");
+    try {
+      await task();
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      pending.current = false;
+      setBusy(false);
+    }
+  }
+
+  async function refresh() {
+    setPreview("");
+    setPdf(undefined);
+    setInk(null);
+    setData(undefined);
+    setData(await (await post("list")).json());
+  }
+  useEffect(() => { void run(refresh); }, [session]);
+
+  async function openCopy() {
+    const response = await post("pdf");
+    if (item?.sha256) {
+      await saveChecked(response, item.sha256, "guarantee-r" + item.revision + ".pdf");
+      return;
+    }
+    const blob = await response.blob();
+    if (!blob.size || blob.type !== "application/pdf") throw Error("Preview unavailable. Refresh and try again.");
+    setPdf(blob);
+  }
+
+  const canSign = item?.can_sign && item.terms && item.digest && !item.sha256 && !data?.closed;
+  function sign(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!item || !canSign || !preview || !ink || !new FormData(event.currentTarget).has("consent")) return;
+    void run(async () => {
+      const response = await post("sign", {
+        revision: item.revision, digest: item.digest, consent: true, signature: ink,
+      });
+      if (!(await response.json()).ok) throw Error("Signature not confirmed. Verify again to check the status.");
+      setSigned(true);
+      setPreview("");
+      setPdf(undefined);
+      setInk(null);
+      setData(undefined);
+    });
+  }
+
+  return <section aria-label="Separate guarantee" aria-busy={busy}
+    className="space-y-4 rounded-xl border border-slate-700 bg-slate-900 p-4 sm:p-6 [overflow-wrap:anywhere]">
+    <div className="flex flex-wrap items-center justify-between gap-3">
+      <h2 className="text-lg font-semibold">Separate guarantee</h2>
+    </div>
+    {error && <p role="alert" className="text-amber-200">{error}</p>}
+    {busy && <p role="status">Processing your request…</p>}
+    {signed && <p role="status" className="text-teal-200">Guarantee signed. Verify again to check its status or download your copy.</p>}
+    {data && !item && <p>No separate guarantee has been issued yet. Check again later using your invitation.</p>}
+    {item && <>
+      <p className="text-sm text-slate-300">{item.name} · Revision {item.revision} · {item.status}</p>
+      <p className="whitespace-pre-line leading-relaxed">{item.terms}</p>
+      {!preview ? <button className={primary} type="button" disabled={busy} onClick={() => run(openCopy)}>
+        {item.sha256 ? "Download signed guarantee" : "Preview guarantee"}
+      </button> : <>
+        <iframe src={preview} title="Guarantee preview" className="h-[55vh] w-full rounded-lg bg-white" />
+        <a href={preview} target="_blank" rel="noopener noreferrer" className="inline-block text-teal-300 underline">Open PDF in a new tab</a>
+        {canSign && <form onSubmit={sign} className="space-y-4">
+          <label className="flex items-start gap-3">
+            <input className="mt-1" type="checkbox" name="consent" required disabled={busy}/>
+            I have reviewed revision {item.revision} and agree to sign this guarantee separately from my participation.
+          </label>
+          <SignaturePad onChange={setInk} disabled={busy} />
+          <button className={primary} type="submit" disabled={busy || !ink}>Sign guarantee</button>
+        </form>}
+      </>}
+    </>}
   </section>;
 }

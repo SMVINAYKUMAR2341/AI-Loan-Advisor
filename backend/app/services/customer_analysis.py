@@ -1,10 +1,12 @@
 """Read-only customer projection of a saved application. Never invokes inference."""
+from app.services.assessment_view import assessed_terms, current_prediction
 from app.services.loan_documents import Folio, cash
 from app.services.affordability import obligations
 
 
 def snapshot(application) -> dict:
-    prediction = application.prediction
+    amount, months = assessed_terms(application)
+    prediction = current_prediction(application, application.prediction)
     income = application.monthly_income
     debt = application.monthly_debt_payments
     emi = prediction.emi
@@ -15,8 +17,8 @@ def snapshot(application) -> dict:
     return {
         "reference": str(application.id)[:8].upper(),
         "created_at": application.created_at.isoformat(),
-        "amount": application.loan_amount,
-        "months": application.loan_duration,
+        "amount": amount,
+        "months": months,
         "rate": prediction.interest_rate,
         "emi": emi,
         "total_interest": prediction.total_interest,

@@ -1,5 +1,7 @@
+from app.services.assessment_view import current_prediction
+from app.kyc.bank_review import BankDecision, admin_bank, bank_state, bank_verified
 from app import aggregates
-from app.services.review_scope import visible_case
+from app.services.review_scope import visible_case, require_submitted, reopen, in_queue
 from app.services.affordability import obligations
 from app import lifecycle
 from app.core.runtime import logger
@@ -23,6 +25,35 @@ from fastapi import Body, Request
 
 
 router = APIRouter()
+
+
+async def review_token(db, loan):
+    """Identify the entire officer snapshot, including evidence changed in another tab."""
+    import json
+    from hashlib import sha256
+    from app.services.underwriting import Case
+    from app.kyc.bank_review import revision
+    ident = loan.id
+    doc = models.KYCDocument
+    documents = await db.execute(select(doc.id, doc.verification_status, doc.verified_at,
+        doc.uploaded_at, doc.file_path).where(doc.application_id == ident).order_by(doc.id))
+    bank = await db.scalar(select(models.BankAccountDetails).where(
+        models.BankAccountDetails.application_id == ident))
+    snapshot = [ident, loan.lifecycle_status, loan.lifecycle_updated_at, loan.features_json,
+                loan.loan_amount, loan.loan_duration, loan.loan_purpose,
+                [tuple(row) for row in documents],
+                (revision(bank), bank.is_verified, bank.verification_ref, bank.requires_reentry,
+                 bank.verification_method) if bank else None,
+                await db.scalar(select(Case.version).where(Case.application_id == ident)),
+                await db.scalar(select(models.OfficerReview.id).where(
+                    models.OfficerReview.application_id == ident).order_by(
+                    models.OfficerReview.reviewed_at.desc(), models.OfficerReview.id.desc()).limit(1))]
+    return sha256(json.dumps(snapshot, sort_keys=True, default=str).encode()).hexdigest()
+
+
+async def require_current_review(db, loan, expected):
+    if (loan.features_json or {}).get("review_paused") or await review_token(db, loan) != expected:
+        raise HTTPException(409, "This application changed. Review the latest details before continuing.")
 
 
 def _review_metrics(application, prediction):
@@ -153,6 +184,7 @@ async def update_application_decision(
     application_id: UUID,
     decision: str,  # APPROVED, REJECTED, DOCUMENTS_REQUIRED
     justification: str,
+    expected_revision: str,
     current_admin: models.AdminUser = Depends(auth.get_current_review_officer),
     db: AsyncSession = Depends(database.get_db)
 ):
@@ -212,8 +244,15 @@ async def update_application_decision(
         )
 
         from app.services import underwriting
+        await require_current_review(db, application, expected_revision)
+        require_submitted(application)
+        if normalized_decision == lifecycle.APPROVED:
+            bank = await db.scalar(select(models.BankAccountDetails).where(models.BankAccountDetails.application_id == application.id))
+            underwriting.require(await bank_verified(db, bank), "Verified payout account required")
         if normalized_decision == lifecycle.APPROVED and underwriting.enabled(application):
             _, case = await underwriting.fetch(db, application)
+            evidence = await lifecycle.load_kyc_evidence(db, application.id)
+            underwriting.require(evidence.required_verified, "Verify the required KYC documents before approval")
             missing = underwriting.assess(application, case)["missing"]
             underwriting.require(not missing, "Complete review: " + ", ".join(missing))
         elif normalized_decision == lifecycle.APPROVED and lifecycle.joint_requested(application.features_json):
@@ -249,6 +288,8 @@ async def update_application_decision(
             allowed_from=lifecycle.OFFICER_REVIEW_STATUSES,
             action="record an officer decision",
         )
+        if normalized_decision == lifecycle.APPROVED and underwriting.enabled(application):
+            await lifecycle.sync_kyc(db, application, actor_type="admin", actor_id=officer_id, trigger="preliminary_approval")
         new_status = application.lifecycle_status
         review_id = review.id
 
@@ -301,6 +342,7 @@ async def request_documents(
     application_id: UUID,
     document_types: str,  # Comma-separated list
     message: str,
+    expected_revision: str,
     require_office_visit: bool = False,
     current_admin = Depends(auth.get_current_admin),
     db: AsyncSession = Depends(database.get_db)
@@ -342,6 +384,9 @@ async def request_documents(
     if not doc_list:
         raise HTTPException(status_code=422, detail="Select at least one document.")
 
+    await require_current_review(db, application, expected_revision)
+    require_submitted(application)
+    reopen(application)
     # The request is a review outcome: append it to the review history.
     justification = "Documents requested: " + ", ".join(d for d in doc_list if d)
     if require_office_visit:
@@ -435,7 +480,7 @@ async def get_application_full_details(
     review and ``officer_reviews`` the full history, oldest first.
     """
     # Fetch application
-    app_query = select(models.LoanApplication).where(models.LoanApplication.id == application_id)
+    app_query = select(models.LoanApplication).where(models.LoanApplication.id == application_id).with_for_update(read=True)
     result = await db.execute(app_query)
     application = result.scalars().first()
 
@@ -445,6 +490,7 @@ async def get_application_full_details(
             detail="Application not found"
         )
 
+    require_submitted(application)
     # Fetch customer details
     user_query = select(models.User).where(models.User.id == application.user_id)
     result = await db.execute(user_query)
@@ -453,7 +499,7 @@ async def get_application_full_details(
     # Fetch prediction
     pred_query = select(models.LoanPrediction).where(models.LoanPrediction.application_id == application_id)
     result = await db.execute(pred_query)
-    prediction = result.scalars().first()
+    prediction = current_prediction(application, result.scalars().first())
 
     # Fetch KYC documents
     docs_query = select(models.KYCDocument).where(models.KYCDocument.application_id == application_id)
@@ -476,6 +522,8 @@ async def get_application_full_details(
     agreement = result.scalars().first()
 
     return {
+        "review_revision": await review_token(db, application),
+        "bank_details": await admin_bank(db, application.id),
         "application": {
             "id": str(application.id),
             "tracking_id": str(application.id)[:8].upper(),
@@ -587,7 +635,7 @@ async def get_application_by_tracking_id(
         raise HTTPException(status_code=400, detail="Expected an eight-character application reference.")
     matches = (await db.execute(
         select(models.LoanApplication).where(
-            models.LoanApplication.id.between(UUID(reference + "0" * 24), UUID(reference + "f" * 24))
+            in_queue(), models.LoanApplication.id.between(UUID(reference + "0" * 24), UUID(reference + "f" * 24))
         ).limit(2)
     )).scalars().all()
     if len(matches) > 1:
@@ -610,7 +658,7 @@ async def get_application_by_tracking_id(
         models.LoanPrediction.application_id == matching_app.id
     )
     pred_result = await db.execute(pred_query)
-    prediction = pred_result.scalars().first()
+    prediction = current_prediction(matching_app, pred_result.scalars().first())
 
     # Get KYC documents for this application
     docs_query = select(models.KYCDocument).where(
@@ -634,12 +682,7 @@ async def get_application_by_tracking_id(
     kyc_result = await db.execute(kyc_query)
     kyc_status = kyc_result.scalars().first()
 
-    # Get bank details
-    bank_query = select(models.BankAccountDetails).where(
-        models.BankAccountDetails.application_id == matching_app.id
-    )
-    bank_result = await db.execute(bank_query)
-    bank_details = bank_result.scalars().first()
+    bank_details = await admin_bank(db, matching_app.id)
 
     # Check if already disbursed
     disb_query = select(models.Disbursement).where(
@@ -679,7 +722,7 @@ async def get_application_by_tracking_id(
             "step_1_documents": kyc_status.step_1_documents if kyc_status else "NOT_STARTED",
             "step_2_bank_details": kyc_status.step_2_bank_details if kyc_status else "NOT_STARTED",
             "step_3_agreement": kyc_status.step_3_agreement if kyc_status else "NOT_STARTED",
-            "can_proceed_to_disbursement": kyc_status.can_proceed_to_disbursement if kyc_status else False,
+            "can_proceed_to_disbursement": bool(kyc_status and kyc_status.can_proceed_to_disbursement and bank_details and bank_details["is_verified"]),
             "documents_count": len(documents),
         },
         "documents": [
@@ -707,12 +750,7 @@ async def get_application_by_tracking_id(
             }
             for doc in all_user_documents
         ],
-        "bank_details": {
-            "account_holder_name": bank_details.account_holder_name if bank_details else None,
-            "bank_name": bank_details.bank_name if bank_details else None,
-            "account_number_masked": bank_details.account_number_masked,
-            "ifsc_code": bank_details.ifsc_code if bank_details else None,
-        } if bank_details else None,
+        "bank_details": bank_details,
         "disbursement": {
             "status": disbursement.status if disbursement else "NOT_DISBURSED",
             "amount": disbursement.amount if disbursement else None,
@@ -822,7 +860,7 @@ async def get_application_details(
         select(models.LoanApplication, models.LoanPrediction, models.User)
         .outerjoin(models.LoanPrediction, models.LoanApplication.id == models.LoanPrediction.application_id)
         .join(models.User, models.LoanApplication.user_id == models.User.id)
-        .where(models.LoanApplication.id == app_id)
+        .where(models.LoanApplication.id == app_id, in_queue())
     )
 
     result = await db.execute(query)
@@ -893,3 +931,60 @@ async def get_all_customers(
         "kyc_verified": u.kyc_verified,
         "created_at": u.created_at.isoformat() if u.created_at else None
     } for u in users]
+
+
+@router.post("/admin/applications/{application_id}/verify-bank")
+async def review_bank_account(
+    application_id: UUID, body: BankDecision,
+    officer=Depends(auth.require_permission("kyc.review")),
+    db: AsyncSession = Depends(database.get_db),
+):
+    from app.core.crypto import decrypt_text
+    from app.kyc.status import recompute_kyc_status
+
+    loan = await db.scalar(select(models.LoanApplication).where(
+        models.LoanApplication.id == application_id, visible_case(officer.id)
+    ).with_for_update())
+    if not loan:
+        raise HTTPException(404, "Application unavailable for review")
+    require_submitted(loan)
+    if (loan.lifecycle_status not in lifecycle.OFFICER_REVIEW_STATUSES
+            and loan.lifecycle_status not in (lifecycle.APPROVED, lifecycle.KYC_PENDING,
+                                              lifecycle.KYC_SUBMITTED, lifecycle.KYC_VERIFIED)):
+        raise HTTPException(409, "Bank review is closed")
+    bank = await db.scalar(select(models.BankAccountDetails).where(
+        models.BankAccountDetails.application_id == application_id,
+        models.BankAccountDetails.user_id == loan.user_id,
+        models.BankAccountDetails.id == body.bank_details_id).with_for_update())
+    state = await bank_state(db, bank)
+    if (state.get("verification_status") != "PRELIMINARY"
+            or state["bank_revision"] != body.bank_revision
+            or state["proof_document_id"] != str(body.proof_document_id)):
+        raise HTTPException(409, "Refresh bank details and review the current proof")
+    if body.approved and state.get("name_review_required") and (
+            not state.get("profile_name") or not body.ownership_confirmed):
+        raise HTTPException(422, "Verify the applicant’s identity and account ownership before approval.")
+    if body.approved and decrypt_text(bank.account_number_encrypted) != body.account_number.strip():
+        raise HTTPException(422, "Enter the matching account number from the proof")
+    if not body.approved and not body.reason.strip():
+        raise HTTPException(422, "Provide a reason for rejection")
+    bank.is_verified = body.approved
+    bank.requires_reentry = not body.approved
+    bank.verification_method = "OFFICER_DOCUMENT" if body.approved else "DOCUMENT_REJECTED"
+    bank.verification_ref = f"{body.bank_revision}:{body.proof_document_id}"
+    bank.verified_at = datetime.now(timezone.utc) if body.approved else None
+    if not body.approved:
+        reopen(loan)
+    await log_audit(db, officer.id, "BANK_VERIFIED" if body.approved else "BANK_REJECTED",
+                    "bank_account", bank.id, "Officer reviewed bank proof",
+                    metadata={"reference": bank.verification_ref, "reason": body.reason.strip(),
+                              "name_review_required": state.get("name_review_required"),
+                              "ownership_confirmed": body.approved and body.ownership_confirmed},
+                    actor_type="admin")
+    await recompute_kyc_status(db, application_id)
+    if body.approved:
+        from app.services.hybrid import evaluate
+        await evaluate(db, loan)
+    result = await bank_state(db, bank)
+    await db.commit()
+    return result

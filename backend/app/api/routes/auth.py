@@ -1,7 +1,10 @@
 import base64
+import asyncio
 import os
 import time
 import uuid
+import smtplib
+from email.message import EmailMessage
 from datetime import timezone
 from cryptography.hazmat.primitives.twofactor import InvalidToken
 from cryptography.hazmat.primitives.twofactor.totp import TOTP
@@ -387,6 +390,34 @@ def issue_reset_token(account):
                        "staff": isinstance(account, models.AdminUser),
                        "exp": int(time.time()) + 600, "jti": uuid.uuid4().hex},
                       auth.SECRET_KEY, algorithm=auth.ALGORITHM)
+
+@router.post("/auth/forgot-password")
+async def forgot_password(body: schemas.PasswordRecoveryRequest, request: Request,
+                          db=Depends(database.get_db)):
+    """Send a short-lived recovery link without disclosing account existence."""
+    account = await db.scalar(select(models.User).where(models.User.email.ilike(body.email)))
+    if account and account.is_active:
+        token = issue_reset_token(account)
+        base = os.getenv("CUSTOMER_PORTAL_URL", "http://127.0.0.1:8080").rstrip("/")
+        message = EmailMessage()
+        message["Subject"] = "Loan Advisor password recovery"
+        message["From"] = os.getenv("SMTP_FROM", "")
+        message["To"] = account.email
+        message.set_content(f"Use this link within 10 minutes to reset your password:\n{base}/reset-password?token={token}\n\nIf you did not request this, ignore this email.")
+        host = os.getenv("SMTP_HOST")
+        user = os.getenv("SMTP_USER")
+        password = os.getenv("SMTP_PASSWORD")
+        if host and message["From"]:
+            def deliver():
+                with smtplib.SMTP_SSL(host, int(os.getenv("SMTP_PORT", "465")), timeout=10) as smtp:
+                    if user and password:
+                        smtp.login(user, password)
+                    smtp.send_message(message)
+            try:
+                await asyncio.to_thread(deliver)
+            except (OSError, smtplib.SMTPException):
+                pass
+    return {"message": "If an active account matches, recovery instructions have been sent."}
 
 
 @router.post("/auth/reset-password")

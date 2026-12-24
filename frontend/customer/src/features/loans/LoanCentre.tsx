@@ -1,23 +1,40 @@
+import { ApplicationEditor } from "./ApplicationEditor";
+import { FileText, FolderOpen, Landmark, CalendarDays, Download, Eye, ChevronDown } from "lucide-react";
 import { ReportActions } from "../../../../shared/ReportActions";
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Instruments } from "./Instruments";
-import { SecurityCase } from "./Underwriting";
+
 import { appointment, canVisit, dueLabel, stamp, type Dossier } from "../../../../shared/custody";
 import { formValues } from "../../../../shared/underwriting";
 
 const card =
   "space-y-3 rounded-xl border border-slate-700 bg-slate-900 p-4 text-sm text-slate-200 break-words";
+const heading = "flex items-center gap-2 text-lg font-semibold text-white [&>svg]:text-teal-300";
+const row = "flex flex-col gap-4 rounded-xl border border-slate-700 bg-slate-950/30 p-4 md:flex-row md:items-center md:justify-between";
+const action = "inline-flex items-center justify-center gap-2 rounded-lg border border-slate-600 px-3 py-2 font-medium text-teal-200 hover:bg-slate-800 focus-visible:ring-2 focus-visible:ring-teal-300";
 const link = "text-teal-300 underline underline-offset-4";
 const input = "block w-full rounded-lg bg-slate-950 p-2 border border-slate-600 mt-1";
 const btn = "rounded-lg px-3 py-2 bg-teal-300 text-slate-950 font-semibold disabled:opacity-50";
 const money = (x: unknown) => "₹" + Number(x).toLocaleString("en-IN");
+const disclosure = "flex cursor-pointer list-none items-center justify-between gap-3 font-semibold [&::-webkit-details-marker]:hidden";
+const chevron = <ChevronDown aria-hidden size={16} className="shrink-0 text-teal-300 transition-transform group-open:rotate-180"/>;
+
+function documentName(label: string) {
+  if (!/^[A-Z0-9_ -]+$/i.test(label) || (!label.includes("_") && label !== label.toUpperCase())) return label;
+  return label.split(/[_ ]+/).map((word, index) => {
+    if (/^(PAN|KYC|ITR|GST|NOC|EMI|ID|RC)$/i.test(word)) return word.toUpperCase();
+    if (index === 0 || /^aadhaar$/i.test(word)) return word.charAt(0).toUpperCase() + word.slice(1).toLowerCase();
+    return word.toLowerCase();
+  }).join(" ");
+}
+
 function Values({ data }: { data: Record<string, unknown> }) {
   return (
-    <dl className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+    <dl className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
       {Object.entries(data).map(([k, v]) => (
-        <div key={k} className="min-w-0">
+        <div key={k} className="min-w-0 rounded-xl bg-slate-800/70 p-3">
           <dt className="text-slate-400 capitalize">{k.replace(/_/g, " ").replace("#", "")}</dt>
-          <dd className="break-words">
+          <dd className="mt-1 break-words font-semibold text-white tabular-nums">
             {v == null ? "Unavailable" : typeof v === "boolean" ? (v ? "Yes" : "No") : String(v)}
           </dd>
         </div>
@@ -26,9 +43,20 @@ function Values({ data }: { data: Record<string, unknown> }) {
   );
 }
 type Requester = (path: string, init?: RequestInit) => Promise<Response>;
-export function LoanCentre({ id, request, managed }: { id: string; request: Requester; managed: boolean }) {
+type LoanCentreProps = {
+  id: string; request: Requester; initialTab?: string; draft?: boolean; submitDraft?: () => Promise<void>;
+};
+
+export function LoanCentre(props: LoanCentreProps) {
+  return <LoanRecords key={props.id} {...props}/>;
+}
+
+function LoanRecords({ id, request, initialTab = "Application", draft = false, submitDraft }: LoanCentreProps) {
   const [data, set] = useState<Dossier>();
-  const [tab, choose] = useState(managed ? "Checks" : "Application");
+  const showDraft = draft || !!submitDraft;
+  const [selected, choose] = useState(showDraft ? "Documents" : initialTab);
+  const [prepared, setPrepared] = useState(false);
+  const [reviewed, acknowledge] = useState(false);
   const [error, report] = useState("");
   const [busy, lock] = useState(false);
   const [preview, show] = useState<{ url: string; type: string }>();
@@ -38,12 +66,15 @@ export function LoanCentre({ id, request, managed }: { id: string; request: Requ
     if (!res.ok) throw Error((await res.json().catch(() => null))?.detail || "Unable to open record");
     return res;
   }
+  const latest = useRef(0);
   async function refresh() {
+    const generation = ++latest.current;
     try {
       report("");
-      set(await (await fetchOK(path)).json());
+      const record = await (await fetchOK(path)).json();
+      if (generation === latest.current) set(record);
     } catch (e) {
-      report((e as Error).message);
+      if (generation === latest.current) report((e as Error).message);
     }
   }
   useEffect(() => {
@@ -78,15 +109,17 @@ export function LoanCentre({ id, request, managed }: { id: string; request: Requ
     }
   }
   const file = (url: string, title: string) => (
-    <button type="button" className={link} onClick={() => open(url)}>
+    <button type="button" className={action} onClick={() => open(url)}>
+      <Download size={16}/>
       {title}
     </button>
   );
   function actions(key: string) {
     const url = path + "/files/" + key;
     return (
-      <div className="flex gap-4">
-        <button className={link} onClick={() => open(url, true)}>
+      <div className="flex flex-wrap gap-2 md:shrink-0">
+        <button className={action} onClick={() => open(url, true)}>
+          <Eye size={16}/>
           Preview
         </button>
         {file(url, "Download")}
@@ -117,54 +150,91 @@ export function LoanCentre({ id, request, managed }: { id: string; request: Requ
       }
     };
   }
+  const disbursed = data?.payouts.some(x => x.status === "COMPLETED") ||
+    (d && ["DISBURSED", "REPAYING", "CLOSED"].includes(d.stage));
+  const branchRelevant = d?.custody_version && c && (
+    d.released || d.tracking.length || c.visits.length || c.events.length ||
+    c.payments?.length || Object.keys(c.originals ?? {}).length || Object.keys(c.items).length
+  );
   const boxes = [
-    ...(managed ? ["Checks"] : []),
     "Application",
     "Documents",
-    ...(d?.custody_version ? ["Branch & custody"] : []),
-    "Payments",
+    ...(branchRelevant ? ["Branch & custody"] : []),
+    ...(disbursed ? ["Payments"] : []),
   ];
+  const tab = boxes.includes(selected) ? selected : "Application";
+  const previous = data?.files.filter(f => !f.current).sort((a, b) => b.revision - a.revision) ?? [];
+  const upload = (f: Dossier["files"][number]) => (
+    <article key={f.id} className={row}>
+      <div className="min-w-0 space-y-1">
+        <strong className="text-base text-white">{documentName(f.label)}</strong>
+        <p className="text-slate-400">
+          {f.current && <span className="text-teal-300">Current · </span>}
+          Revision {f.revision} · {stamp(f.at)}
+        </p>
+      </div>
+      {actions(f.id)}
+    </article>
+  );
   return (
-    <section className={card}>
+    <section id="application-records" className="scroll-mt-28 sm:scroll-mt-20 space-y-4 rounded-2xl border border-slate-700 bg-slate-900 p-3 sm:p-5 text-sm text-slate-200 [overflow-wrap:anywhere]">
+      {showDraft ? <>
+        <h3 className={heading}><FileText size={20}/>Draft loan agreement</h3>
+        <p>Unsigned draft for review. The bank will confirm the final terms after verification. You can sign the verified agreement after approval.</p>
+        {d && <>
+          <Values data={{loan_purpose:d.product, principal:money(d.amount), term:d.months+" months",
+            annual_interest:d.rate+"%", estimated_monthly_EMI:money(d.emi),
+            security:d.secured || Object.keys(d.assets).length ? "Secured" : "Unsecured"}}/>
+          <h4 className={heading}>Purpose and repayment</h4>
+          <Values data={d.details}/>
+          <p>Repayments are due monthly under the final repayment schedule. Review fees, payment dates and any security obligations in the issued agreement before signing.</p>
+          {data?.bank && <Values data={data.bank}/>}
+          {Object.entries(d.roles).map(([role,person]) => <p key={role} className="capitalize">{role.endsWith("-owner") ? "Asset owner" : role} · {person.relationship || (person.spouse ? "Spouse" : "")} {person.accepted ? "Consent received" : "Consent required"}</p>)}
+          {Object.entries(d.assets).map(([key,a]) => <Values key={key} data={{asset:a.kind,description:a.description,owner:a.owner,estimated_value:money(a.value),outstanding:money(a.charges)}}/>)}
+        </>}
+      </> : <>
       <div className="flex items-center justify-between">
         <h3 className="font-semibold text-lg">Loan records</h3>
-        <button className={link} onClick={refresh}>
-          Refresh records
-        </button>
       </div>
       <ReportActions key={"ReportActions:" + id} reference={id}
-        load={signal => request("/loan-application/" + encodeURIComponent(id) + "/report", { signal, cache: "no-store" })} />
-      <nav aria-label="Loan records" className="flex flex-wrap gap-2">
+        load={signal => request("/loan-application/" + encodeURIComponent(id) + "/report", { signal, cache: "no-store" })}
+        qrLoad={() => request("/loan-application/" + encodeURIComponent(id) + "/report-qr", { cache: "no-store" })} />
+      <nav aria-label="Loan records" className="flex flex-wrap gap-1 rounded-xl border border-slate-700 bg-slate-950/60 p-1.5">
         {boxes.map((x) => (
           <button
             aria-pressed={tab === x}
             key={x}
-            className={tab === x ? btn : "rounded-lg px-3 py-2 bg-slate-800"}
+            className={"flex flex-auto basis-[42%] sm:basis-0 items-center justify-center gap-2 rounded-lg px-2 py-3 text-xs font-semibold transition " +
+              (tab === x ? "bg-teal-300 text-slate-950" : "text-slate-200 hover:bg-slate-800")}
             onClick={() => {
               choose(x);
               show(undefined);
               void refresh();
             }}
           >
+            {x === "Application" ? <FileText size={16}/> : x === "Documents" ? <FolderOpen size={16}/> :
+              x === "Payments" ? <CalendarDays size={16}/> : <Landmark size={16}/>}
             {x}
           </button>
         ))}
       </nav>
+      </>}
       {error && (
         <p role="alert" className="text-rose-300">
           {error}
+          <button type="button" className={action} disabled={busy} onClick={() => void refresh()}>Retry loading records</button>
         </p>
       )}
-      {tab === "Checks" && <SecurityCase key={"SecurityCase:" + id} request={request} id={id} />}
+
       {!data && !error && <p>Loading your records…</p>}
       {tab === "Application" && data && (
         <>
-          <h4 className="font-semibold">Submitted application</h4>
-          {file(path + "/print/application", "Download application PDF")}
+          {!showDraft && d && <ApplicationEditor key={id} id={id} request={request} refresh={refresh}/>}
+          <h4 className={heading}><FileText size={20}/>Submitted application</h4>
           <Values data={data.form} />
           {data.original && (
             <div className={card}>
-              <h4>Original funding request</h4>
+              <h4 className="text-base font-semibold text-white">Original funding request</h4>
               <Values data={data.original.details} />
               <Values
                 data={{
@@ -180,13 +250,13 @@ export function LoanCentre({ id, request, managed }: { id: string; request: Requ
           )}
           {data.bank && (
             <div className={card}>
-              <h4>Verified account record</h4>
+              <h4 className="text-base font-semibold text-white">Bank account details</h4>
               <Values data={data.bank} />
             </div>
           )}
           {d && (
             <p>
-              Current participant, purpose and collateral information is under Checks. Private participant
+              Review your application details in the tabs above. Private participant
               evidence is visible only to authorised reviewers.
             </p>
           )}
@@ -194,7 +264,7 @@ export function LoanCentre({ id, request, managed }: { id: string; request: Requ
       )}
       {tab === "Documents" && data && (
         <>
-          <h4>My uploads and issued copies</h4>
+          <h4 className={heading}><FolderOpen size={20}/>{showDraft ? "Uploaded documents" : "My uploads and issued copies"}</h4>
           {preview && (
             <div className={card}>
               <button className={link} onClick={() => show(undefined)}>
@@ -208,27 +278,43 @@ export function LoanCentre({ id, request, managed }: { id: string; request: Requ
             </div>
           )}
           {!data.files.length && !data.kyc.length && <p>No uploaded files on record.</p>}
-          {data.files.map((f) => (
-            <article key={f.id} className={card}>
-              <strong>{f.label}</strong>
-              <p>
-                {f.current ? "Current" : "Previous"} · Revision {f.revision} · {stamp(f.at)}
-              </p>
-              {actions(f.id)}
-            </article>
-          ))}
+          {data.files.filter(f => f.current).map(upload)}
+          {data.kyc.length > 0 && <h5 className="font-semibold text-slate-300">KYC documents</h5>}
           {data.kyc.map((x) => (
-            <article key={x.id} className={card}>
-              <strong>{x.document_type}</strong>
+            <article key={x.id} className={row}>
+              <div className="min-w-0 space-y-1 text-slate-400 [&>strong]:text-base [&>strong]:text-white">
+              <strong>{documentName(x.document_type)}</strong>
               <p>
                 {x.file_name} · {stamp(x.uploaded_at)}
               </p>
               <p>
                 {x.verification_status} · {x.verification_notes}
               </p>
+              </div>
               {x.available ? actions(x.id) : <p>Restricted or unavailable copy. Contact your branch.</p>}
             </article>
           ))}
+          {showDraft && !data.agreement && <section className="space-y-3 rounded-xl border border-teal-500/40 bg-slate-950/50 p-4">
+            <h4 className={heading}><FileText size={20}/>Loan agreement · 30 pages</h4>
+            <p>Review your details, repayment schedule and document previews. Open the downloaded PDF’s Attachments panel for the original files.</p>
+            <ReportActions agreement onPrepared={() => setPrepared(true)} reference={"DRAFT_" + id}
+              load={signal => request(path + "/agreement-draft", { signal, cache: "no-store" })}/>
+            <p className="text-teal-200">Customer signature · Section 21</p>
+            <p>This draft is unsigned. After approval, open the verified agreement here to draw your signature. Submitting for review does not sign the agreement.</p>
+          </section>}
+          {prepared && submitDraft && d && !error && !data.agreement && <>
+            <label className="flex items-start gap-3"><input type="checkbox" checked={reviewed} onChange={e=>acknowledge(e.target.checked)}/>I have reviewed the draft and my uploaded documents.</label>
+            <button className={btn+" w-full"} disabled={!reviewed || busy} onClick={async () => {
+              lock(true);
+              try { await submitDraft(); } finally { lock(false); }
+            }}>{busy ? "Submitting…" : "Submit for review"}</button>
+          </>}
+          {!showDraft && previous.length > 0 && (
+            <details className={card + " group"}>
+              <summary className={disclosure}>Previous versions ({previous.length}){chevron}</summary>
+              {previous.map(upload)}
+            </details>
+          )}
           {data.agreement && (
             <div className={card}>
               <Values data={data.agreement} />
@@ -242,7 +328,8 @@ export function LoanCentre({ id, request, managed }: { id: string; request: Requ
         </>
       )}
       {tab === "Branch & custody" && data && d && c && (
-        <fieldset disabled={busy} className="space-y-4">
+        <fieldset disabled={busy} className="min-w-0 space-y-4">
+          <h4 className={heading}><Landmark size={20}/>Branch visits and document custody</h4>
           {d.tracking.map((x) => (
             <div key={x.key} className={card}>
               <strong>
@@ -265,8 +352,7 @@ export function LoanCentre({ id, request, managed }: { id: string; request: Requ
           ))}
           {!d.released && d.editable && !c.originals && (
             <p>
-              Branch verification opens after preliminary approval. Your officer will list the originals to
-              bring.
+              Visit a branch only if the bank requests it. Any required originals will be listed here.
             </p>
           )}
           {d.released && <p>Release completed {stamp(d.released.at)}</p>}
@@ -285,7 +371,8 @@ export function LoanCentre({ id, request, managed }: { id: string; request: Requ
             </div>
           ))}
           {c.visits.map((v) => (
-            <div className={card} key={v.id}>
+            <div className={row} key={v.id}>
+              <div className="min-w-0 space-y-1">
               <strong>
                 {v.purpose} · {v.status}
               </strong>
@@ -293,16 +380,20 @@ export function LoanCentre({ id, request, managed }: { id: string; request: Requ
                 {stamp(v.when)} · {v.branch} · {v.address}
               </p>
               <p>{v.note}</p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
               {file(path + "/print/appointment?key=" + v.id, "Appointment letter")}
               {v.status === "Proposed" && v.proposer === "Officer" && (
                 <form onSubmit={move("Confirm", v.id)}>
                   <button className={btn}>Confirm visit</button>
                 </form>
               )}
+              </div>
             </div>
           ))}
-          {canVisit(d) && (Object.keys(d.assets).length > 0 || (d.stage !== "CLOSED" && c.originals)) && (
-            <form className={card} onSubmit={move(upcoming ? "Reschedule" : "Book", upcoming?.id)}>
+          {canVisit(d) && (d.stage === "CLOSED" || upcoming || Object.values(c.originals ?? {}).some(x => !x.checked) || Object.values(c.items).some(x => !x.received)) && (
+            <form className={row} onSubmit={move(upcoming ? "Reschedule" : "Book", upcoming?.id)}>
+              <div className="min-w-0 flex-1 space-y-3">
               <strong>
                 {upcoming
                   ? "Reschedule visit"
@@ -339,6 +430,7 @@ export function LoanCentre({ id, request, managed }: { id: string; request: Requ
                 aria-label="Appointment note"
                 placeholder="Optional note to the branch"
               />
+              </div>
               <button className={btn}>{upcoming ? "Request new time" : "Request appointment"}</button>
             </form>
           )}
@@ -402,8 +494,8 @@ export function LoanCentre({ id, request, managed }: { id: string; request: Requ
                     )}
                     {x.heir && <p>Legal-heir receipt · {stamp(x.ack)}</p>}
                     {!x.heir && x.retained && (!x.accepted || (x.returned && !x.ack)) && (
-                      <form onSubmit={move(x.returned ? "Acknowledge return" : "Accept receipt", key)}>
-                        <label className="block mb-2">
+                      <form className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between [&>button]:shrink-0" onSubmit={move(x.returned ? "Acknowledge return" : "Accept receipt", key)}>
+                        <label className="block">
                           <input type="checkbox" required name="confirm" />{" "}
                           {x.returned
                             ? "I received and checked the returned item against its record."
@@ -416,29 +508,30 @@ export function LoanCentre({ id, request, managed }: { id: string; request: Requ
                 ))}
             </article>
           ))}
-          <details>
-            <summary>Branch history</summary>
-            {c.events.map((x, i) => (
-              <p key={i}>
-                {stamp(x.at)} · {x.action} {x.branch}
-              </p>
-            ))}
-          </details>
         </fieldset>
       )}
       {data && tab === "Payments" && (
         <>
+          <h4 className={heading}><CalendarDays size={20}/>Payments and instalments</h4>
+          {data.payouts.length > 0 && <h5 className="font-semibold">Disbursements</h5>}
           {data.payouts.map((x, i) => (
             <Values key={i} data={x} />
           ))}
           {!data.repayments.length ? (
-            <p>No instalments scheduled.</p>
+            <p className="rounded-xl border border-dashed border-slate-600 p-6 text-center text-slate-300">No instalments scheduled yet.</p>
           ) : (
             <>
+              <h5 className="font-semibold">Repayment schedule · {data.repayments.length} instalments</h5>
               {data.repayments.map((r) => (
-                <details className={card} key={r.emi_number}>
-                  <summary>
-                    EMI {r.emi_number} · {money(r.emi_amount)} · {r.due_date} · {r.payment_status}
+                <details className="group rounded-xl border border-slate-700 bg-slate-950/30 p-4 open:space-y-4" key={r.emi_number}>
+                  <summary className={disclosure}>
+                    <span className="grid min-w-0 flex-1 gap-1 sm:grid-cols-3 sm:items-center">
+                      <strong className="text-white">EMI {r.emi_number}</strong>
+                      <span className="text-slate-300">Due {r.due_date}</span>
+                      <strong className="text-base tabular-nums text-white sm:text-right">{money(r.emi_amount)}</strong>
+                    </span>
+                    <span className="rounded-full bg-slate-800 px-3 py-1 text-xs font-medium text-slate-200">{r.payment_status}</span>
+                    {chevron}
                   </summary>
                   <Values data={r} />
                 </details>

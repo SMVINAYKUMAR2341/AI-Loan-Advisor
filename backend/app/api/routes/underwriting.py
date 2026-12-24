@@ -1,6 +1,8 @@
+from app.services.review_scope import reopen, require_submitted, collecting, submitted, missing_materials
 """Role-scoped underwriting actions, serialized on the parent application."""
 
 import base64
+from app.services import participant_guest as guest, underwriting as service
 from app.services.upload_documents import store_evidence, read_evidence
 import json
 from datetime import UTC, datetime, timedelta
@@ -31,7 +33,7 @@ from app.services.underwriting import (
 )
 from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
-from sqlalchemy import select
+from sqlalchemy import delete, select
 
 
 def private(response: Response):
@@ -46,7 +48,7 @@ session = Depends(database.get_db)
 
 Document = Annotated[str, Field(max_length=4200000)]
 SHARING = (
-    "I consent to include my name, income, debt, employment, masked identity numbers, "
+    "I consent to include my name, relationship, income, debt, employment, masked identity numbers, "
     "identity and income documents and signature in the agreement shared with the borrower and lender."
 )
 
@@ -56,6 +58,10 @@ class Action(BaseModel):
     version: int
     action: str
     key: str = Field("", max_length=60)
+    guest: StrictBool = False
+    name: str = Field("", max_length=160)
+    relationship: Literal["Spouse", "Parent", "Sibling", "Child", "Friend", "Other"] | None = None
+    entry: Literal["self", "prefill"] = "self"
     mobile: str = Field("", max_length=16)
     note: str = Field("", max_length=800)
     file: Document = Field("", repr=False)
@@ -92,6 +98,13 @@ async def get_draft(user=customer, db=session):
     return json.loads(decrypt_text(draft.payload)) if draft else None
 
 
+@router.delete("/loan-draft")
+async def discard_draft(user=customer, db=session):
+    await db.execute(delete(Draft).where(Draft.user_id == user.id))
+    await db.commit()
+    return {"discarded": True}
+
+
 @router.put("/loan-draft")
 async def save_draft(body: dict, user=customer, db=session):
     payload = json.dumps(body, allow_nan=False)
@@ -120,19 +133,44 @@ async def load(db, ident, user=None, lock=False):
     return loan, row, data
 
 
+def replaceable(loan, person):
+    return loan.lifecycle_status == lifecycle.KYC_VERIFIED and bool(
+        person.get("sharing_declined") or person.get("replacement") and (
+            person.get("declined") or not person.get("accepted"))
+    )
+
+
+def editable(loan, person):
+    return loan.lifecycle_status in lifecycle.OFFICER_REVIEW_STATUSES or (
+        loan.lifecycle_status == lifecycle.KYC_VERIFIED and person.get("replacement") is True
+    )
+
+
+def public_person(person):
+    return {k: v for k, v in person.items() if k not in ("signature_png", "_access")}
+
+
+def invalidate_signatures(d):
+    for person in d["roles"].values():
+        for field in ("signed", "signed_terms", "share_agreement", "sharing_consent", "signature_png", "signed_snapshot"):
+            person.pop(field, None)
+
+
 def view(loan, row, d, staff=False):
     c=custody.ledger(d)
     result = dict(
         d,
         version=row.version,
         stage=loan.lifecycle_status,
-        pending=outstanding(loan, d),
+        pending=missing_materials(d) if collecting(loan) and not submitted(loan) else outstanding(loan, d),
         editable=loan.lifecycle_status in lifecycle.OFFICER_REVIEW_STATUSES,
         **assess(loan, d),
     )
+    result["marital_status"] = loan.marital_status
+    result["sms_available"] = guest.sms_ready()
     result["tracking"]=custody.tracking(loan,d)
     result["roles"] = {
-        k: {f: value for f, value in person.items() if f != "signature_png"}
+        k: public_person(person)
         for k, person in d["roles"].items()
     }
     if not staff:
@@ -142,9 +180,10 @@ def view(loan, row, d, staff=False):
                 result[k] = {"at": d[k]["at"]}
         result["roles"] = {
             k: {
-                f: p[f]
-                for f in ("spouse", "invited", "accepted", "signed", "declined", "expires")
-                if f in p
+                "replaceable": replaceable(loan, p),
+                **{f: p[f]
+                for f in ("spouse", "invited", "accepted", "signed", "declined", "expires", "guest", "relationship", "entry", "sharing_declined")
+                if f in p}
             }
             for k, p in d["roles"].items()
         }
@@ -200,7 +239,9 @@ async def certificate(ident: UUID, user=customer, db=session):
 
 @router.get("/admin/underwriting/{ident}")
 async def review(ident: UUID, admin=officer, db=session):
-    return view(*await load(db, ident), staff=True)
+    loan, row, data = await load(db, ident)
+    require_submitted(loan)
+    return view(loan, row, data, staff=True)
 
 
 def check(row, body):
@@ -224,7 +265,8 @@ async def evidence(db, loan, d, key, encoded):
 
 @router.get("/admin/underwriting/{ident}/files/{file_id}")
 async def download(ident: UUID, file_id: UUID, admin=officer, db=session):
-    _, _, d = await load(db, ident)
+    loan, _, d = await load(db, ident)
+    require_submitted(loan)
     if str(file_id) not in d["files"].values():
         raise HTTPException(404, "Document unavailable")
     doc = await db.scalar(select(Evidence).where(Evidence.id == file_id, Evidence.application_id == ident))
@@ -286,6 +328,29 @@ async def update(ident: UUID, body: Action, user=customer, db=session):
     loan, row, d = await load(db, ident, user, True)
     check(row, body)
     action, key = body.action, body.key
+    previous = d["roles"].get(key, {})
+    if action == "Resend" or (action == "Invite" and body.guest):
+        cutoff = (datetime.now(UTC) - timedelta(hours=1)).isoformat()
+        require(sum(event["action"] in ("Invite", "Resend") and event["at"] > cutoff
+                    for event in d["history"]) < 10, "Hourly invitation limit reached")
+    if action == "Resend":
+        require(previous.get("guest") and not previous.get("sharing_declined")
+                and guest_allowed(loan, key, previous), "Guest invitation unavailable")
+        access = previous["_access"]
+        current = datetime.now(UTC)
+        require(access["link_until"] - 7 * 86400 + 60 <= current.timestamp(),
+                "Wait one minute before resending")
+        await guest.invite(loan, previous, access["phone"])
+        previous["_access"]["sent"] = access.get("sent", [])
+        previous["expires"] = (current + timedelta(days=7)).isoformat()
+        save(db, row, d, user.id, action, key)
+        await db.commit()
+        return view(loan, row, d)
+    replacing = action == "Invite" and replaceable(loan, previous)
+    if replacing:
+        require(not await db.scalar(select(models.LoanAgreement.id).where(
+            models.LoanAgreement.application_id == loan.id)), "Agreement already issued")
+        d.pop("final", None)
     if action == "Registration":
         require(
             d["product"] == "VEHICLE" and loan.lifecycle_status in lifecycle.REPAYMENT_STATUSES,
@@ -294,7 +359,7 @@ async def update(ident: UUID, body: Action, user=customer, db=session):
         await evidence(db, loan, d, "registration", body.file)
     else:
         require(
-            loan.lifecycle_status in lifecycle.OFFICER_REVIEW_STATUSES,
+            replacing or loan.lifecycle_status in lifecycle.OFFICER_REVIEW_STATUSES,
             "Application locked after preliminary approval",
         )
         if action == "Purpose":
@@ -361,36 +426,43 @@ async def update(ident: UUID, body: Action, user=customer, db=session):
                 if key == "guarantor" and not d["policy"]["guarantor"]:
                     del d["roles"][key]
             else:
-                require(
-                    body.consent and not person.get("accepted"), "Confirm permission to invite this person"
-                )
-                recipient = await db.scalar(
-                    select(models.User).where(
-                        models.User.mobile_number == body.mobile,
-                        models.User.id != user.id,
-                        models.User.is_active.is_(True),
-                    )
-                )
-                require(recipient, "Check the registered mobile number")
-                if key in ("guarantor", "co-applicant"):
-                    require(
-                        not any(
-                            p.get("user") == str(recipient.id)
-                            for k, p in d["roles"].items()
-                            if k != key and k in ("guarantor", "co-applicant")
-                        ),
-                        "Borrower cannot guarantee their own loan",
-                    )
+                require(body.consent and (replacing or not person.get("accepted")),
+                        "Confirm permission to invite this person")
+                relationship = body.relationship or ("Spouse" if person["spouse"] else "Other")
+                require(relationship != "Spouse" or loan.marital_status == "Married", "Check marital status")
+                require(not person["spouse"] or relationship == "Spouse", "Spouse required")
+                number = guest.mobile(body.mobile)
+                require(number != guest.mobile(user.mobile_number, registered=True), "You cannot invite yourself.")
+                for slot, other in d["roles"].items():
+                    if slot == key or slot.endswith("-owner") or key.endswith("-owner"):
+                        continue
+                    phone = other.get("_access", {}).get("phone")
+                    if other.get("user"):
+                        account = await db.get(models.User, UUID(other["user"]))
+                        phone = guest.mobile(account.mobile_number, registered=True)
+                    require(phone != number, "Co-applicant and guarantor must be different people")
                 await reset_person(db, loan, d, key)
-                db.add(Recipient(application_id=loan.id, slot=key, user_id=recipient.id))
-                notify(db, loan, recipient.id, "Review a new participation invitation on your dashboard.")
-                d["roles"][key].update(
-                    user=str(recipient.id),
-                    invited=now(),
-                    expires=(datetime.now(UTC) + timedelta(days=7)).isoformat(),
-                )
+                target = d["roles"][key]
+                target.update(relationship=relationship, entry=body.entry, guest=body.guest,
+                              replacement=replacing, invited=now(),
+                              expires=(datetime.now(UTC) + timedelta(days=7)).isoformat())
+                if body.entry == "prefill":
+                    require(body.name, "Enter participant name")
+                    target.update(name=body.name, details=body.note, income=body.income, debt=body.debt,
+                                  employment=body.employment, aadhaar_last4=body.aadhaar_last4,
+                                  pan_last4=body.pan_last4.upper())
+                if body.guest:
+                    await guest.invite(loan, target, number)
+                else:
+                    recipient_id = await guest.registered_recipient(db, number, user)
+                    db.add(Recipient(application_id=loan.id, slot=key, user_id=recipient_id))
+                    notify(db, loan, recipient_id, "Review a new participation invitation on your dashboard.")
+                    target.update(user=str(recipient_id))
         else:
             raise HTTPException(422, "Unknown action")
+    if action != "Registration":
+        invalidate_signatures(d)
+    reopen(loan)
     save(db, row, d, user.id, action, key)
     await db.commit()
     return view(loan, row, d)
@@ -416,7 +488,9 @@ def signing_mode(loan, d, key, version):
     if not (d.get("final") and person.get("accepted") and verified_group(d, key)):
         return None
     if version is None and loan.lifecycle_status == lifecycle.KYC_VERIFIED:
-        if not (person.get("signed") and person.get("share_agreement")):
+        if (d.get("offer") or {}).get("status") != "accepted":
+            return None
+        if not person.get("signed") or not service.participant_current(d, key):
             return "agreement"
     elif (version in LEGACY_AGREEMENTS and not person.get("signed")
           and loan.lifecycle_status == lifecycle.AGREEMENT_SIGNED):
@@ -459,8 +533,8 @@ async def inbox(user=customer, db=session):
                 released=bool(d.get("released")),
                 stage=loan.lifecycle_status,
                 otp=participant_otp.required(),
-                editable=loan.lifecycle_status in lifecycle.OFFICER_REVIEW_STATUSES,
-                **{k: v for k, v in person.items() if k != "signature_png"},
+                editable=editable(loan, person),
+                **public_person(person),
             )
         )
     return result
@@ -473,14 +547,22 @@ async def respond(ident: UUID, body: Action, user=customer, db=session):
     person = d["roles"].get(key, {})
     if person.get("user") != str(user.id):
         raise HTTPException(404, "Invitation unavailable")
+    return await participant_response(db, loan, row, d, body, user)
+
+
+async def participant_response(db, loan, row, d, body, user=None):
+    key = body.key
+    person = d["roles"][key]
     check(row, body)
-    if body.action == "Sign" or (body.action == "Code" and (d.get("final") or person.get("signed"))):
+    if body.action in ("Sign", "DeclineSharing") or (body.action == "Code" and (d.get("final") or person.get("signed"))):
         version = await db.scalar(select(models.LoanAgreement.agreement_version).where(
             models.LoanAgreement.application_id == loan.id
         ).limit(1))
         mode = signing_mode(loan, d, key, version)
-        require(mode, "Signature unavailable or already recorded")
-    if body.action in ("Code", "Sign", "Accept") and participant_otp.required():
+        require(mode or (body.action == "DeclineSharing" and version is None
+                         and loan.lifecycle_status == lifecycle.KYC_VERIFIED and d.get("final")
+                         and person.get("accepted")), "Signature unavailable or already recorded")
+    if user and body.action in ("Code", "Sign", "Accept") and participant_otp.required():
         require(
             (not person.get("signed") or body.action in ("Sign", "Code"))
             and (person.get("accepted") or now() < person["expires"])
@@ -493,7 +575,7 @@ async def respond(ident: UUID, body: Action, user=customer, db=session):
     if body.action == "Sign":
         require(
             body.consent
-            and auth.verify_password(body.password, user.password_hash),
+            and (user is None or auth.verify_password(body.password, user.password_hash)),
             "Confirm the terms and your account password",
         )
         if mode == "agreement":
@@ -502,19 +584,27 @@ async def respond(ident: UUID, body: Action, user=customer, db=session):
         png = validate_signature_png(body.signature)
         person["signature_png"] = base64.b64encode(png).decode("ascii")
         if mode == "agreement":
+            person.pop("sharing_declined", None)
             person.update(share_agreement=True, sharing_consent=SHARING)
         else:
             # Store the undertaking separately without modifying the signed PDF.
             person.update(share_agreement=False, legacy_undertaking=True)
         person.update(signed=now(), signed_terms=terms(d, key))
+    elif body.action == "DeclineSharing":
+        require(version is None, "Agreement already issued")
+        person.update(sharing_declined=now(), share_agreement=False)
+        for field in ("signed", "signed_terms", "sharing_consent", "signature_png", "signed_snapshot"):
+            person.pop(field, None)
     else:
-        require(loan.lifecycle_status in lifecycle.OFFICER_REVIEW_STATUSES, "Review closed")
+        require(editable(loan, person) and not d.get("final"), "Review closed")
+        invalidate_signatures(d)
         if body.action == "Decline":
             await reset_person(db, loan, d, key, True)
+            d["roles"][key]["replacement"] = bool(person.get("replacement"))
         elif body.action == "Accept":
             require(person.get("accepted") or now() < person["expires"], "Invitation expired")
             require(
-                body.consent and body.note and auth.verify_password(body.password, user.password_hash),
+                body.consent and body.note and (user is None or auth.verify_password(body.password, user.password_hash)),
                 "Confirm consent, your details and password",
             )
             if not key.endswith("-owner"):
@@ -523,11 +613,10 @@ async def respond(ident: UUID, body: Action, user=customer, db=session):
             await evidence(db, loan, d, key, body.file)
             if body.income_file:
                 await evidence(db, loan, d, key + "-income", body.income_file)
-            for field in ("signed", "signed_terms", "share_agreement", "sharing_consent", "signature_png"):
-                person.pop(field, None)
+            require(user or body.name, "Enter your name")
             person.update(
                 accepted=now(),
-                name=f"{user.first_name} {user.last_name}",
+                name=f"{user.first_name} {user.last_name}" if user else body.name,
                 details=body.note,
                 income=body.income,
                 debt=body.debt,
@@ -537,7 +626,8 @@ async def respond(ident: UUID, body: Action, user=customer, db=session):
             )
         else:
             raise HTTPException(422, "Unknown response")
-    save(db, row, d, user.id, body.action, key)
+    reopen(loan)
+    save(db, row, d, user.id if user else "guest:" + key, body.action if user else "Guest" + body.action, key)
     notify(db, loan, loan.user_id, "A participant updated their response. Review your application checks.")
     await db.commit()
     return {"ok": True}
@@ -546,6 +636,7 @@ async def respond(ident: UUID, body: Action, user=customer, db=session):
 @router.post("/admin/underwriting/{ident}")
 async def decide(ident: UUID, body: Action, admin=officer, db=session):
     loan, row, d = await load(db, ident, lock=True)
+    require_submitted(loan)
     check(row, body)
     action, key = body.action, body.key
     require(len(body.note) >= 5, "Provide review notes or a reference")
@@ -553,6 +644,9 @@ async def decide(ident: UUID, body: Action, admin=officer, db=session):
     if action in ("Verified", "Corrections"):
         require(
             loan.lifecycle_status in lifecycle.OFFICER_REVIEW_STATUSES
+            or (loan.lifecycle_status == lifecycle.KYC_VERIFIED and not d.get("final")
+                and (d["roles"].get(key, {}).get("replacement")
+                     or d["roles"].get(key + "-owner", {}).get("replacement")))
             or (key == "registration" and loan.lifecycle_status in lifecycle.DISBURSED_STAGES),
             "Review closed",
         )
@@ -592,6 +686,8 @@ async def decide(ident: UUID, body: Action, admin=officer, db=session):
             "Complete preliminary approval, applicant KYC and all checks",
         )
         await verify_bank(db, loan)
+        for participant in d["roles"].values():
+            participant.pop("replacement", None)
         d["final"] = stamp
     elif action == "Lien":
         if d.get("custody_version"):
@@ -620,6 +716,8 @@ async def decide(ident: UUID, body: Action, admin=officer, db=session):
             d["released"] = stamp
     else:
         raise HTTPException(422, "Unknown decision")
+    if action == "Corrections":
+        reopen(loan)
     save(db, row, d, admin.id, action, key)
     notify(db, loan, loan.user_id, f"{action} recorded. Open application checks for details.")
     for slot, person in d["roles"].items():
@@ -630,5 +728,83 @@ async def decide(ident: UUID, body: Action, admin=officer, db=session):
                 UUID(person["user"]),
                 f"{action} recorded. Check participation requests on your dashboard.",
             )
+    if action == "Verified":
+        from app.services.hybrid import evaluate
+        if await evaluate(db, loan):
+            _, d = await fetch(db, loan)
     await db.commit()
     return view(loan, row, d, True)
+
+
+class GuestAction(Action):
+    session: str = Field(max_length=128, repr=False)
+    action: Literal["Accept", "Decline", "Sign", "DeclineSharing"]
+
+
+GUARANTEE_STAGES = (lifecycle.AGREEMENT_SIGNED,) + lifecycle.DISBURSED_STAGES
+
+
+def guest_allowed(loan, key, person):
+    if loan.lifecycle_status in GUARANTEE_STAGES:
+        return bool(key == "guarantor" and person.get("accepted") and person.get("signed")
+                    and person.get("share_agreement") and not person.get("sharing_declined")
+                    and not person.get("declined"))
+    return loan.lifecycle_status in lifecycle.OFFICER_REVIEW_STATUSES + (
+        lifecycle.APPROVED, lifecycle.KYC_PENDING, lifecycle.KYC_SUBMITTED, lifecycle.KYC_VERIFIED
+    )
+
+
+async def guest_context(db, value, kind):
+    loan, row, data = await load(db, guest.ident(value), lock=True)
+    key, person, state = guest.lookup(data, value, kind)
+    require(guest_allowed(loan, key, person), "Invitation closed")
+    if kind == "session":
+        require(state.get("session_stage") == loan.lifecycle_status and state.get("version") == row.version,
+                "Verify this invitation again")
+    return loan, row, data, key, person, state
+
+
+async def persist_access(db, row, data):
+    # OTP attempts and sessions must not invalidate concurrent review versions.
+    row.payload = encrypt_text(json.dumps(data, allow_nan=False))
+    await db.commit()
+
+
+@router.post("/guest/code")
+async def guest_code(body: guest.Link, db=session):
+    loan, row, data, _, _, state = await guest_context(db, body.token, "link")
+    await guest.challenge(state)
+    state["code_stage"] = loan.lifecycle_status
+    await persist_access(db, row, data)
+    return {"ok": True}
+
+
+@router.post("/guest/verify")
+async def guest_verify(body: guest.Verification, db=session):
+    loan, row, data, key, person, state = await guest_context(db, body.token, "link")
+    if state.get("code_stage") != loan.lifecycle_status or not guest.verify(state, body.code):
+        await persist_access(db, row, data)
+        raise HTTPException(401, "Invalid or expired code")
+    applicant = await db.get(models.User, loan.user_id)
+    invitation = dict(
+        id=loan.id, key=key, version=row.version, terms=terms(data, key), sharing_terms=SHARING,
+        agreement_issued=loan.lifecycle_status in GUARANTEE_STAGES, legacy_sign=False,
+        can_sign=bool(signing_mode(loan, data, key, None)),
+        product=data["product"], applicant=f"{applicant.first_name} {applicant.last_name}",
+        review=data["reviews"].get(key), final=bool(data.get("final")), released=False,
+        stage=loan.lifecycle_status, otp=False, editable=editable(loan, person), **public_person(person),
+    )
+    credential = guest.issue(loan.id, state, "session", 900)
+    state["session_stage"] = loan.lifecycle_status
+    state["version"] = row.version
+    await persist_access(db, row, data)
+    return {"session": credential, "invitation": invitation}
+
+
+@router.post("/guest/respond")
+async def guest_respond(body: GuestAction, db=session):
+    loan, row, data, key, _, state = await guest_context(db, body.session, "session")
+    require(loan.lifecycle_status not in GUARANTEE_STAGES, "Participation closed")
+    require(body.key == key and state["version"] == body.version, "Verify this invitation again")
+    state.pop("session")
+    return await participant_response(db, loan, row, data, body)

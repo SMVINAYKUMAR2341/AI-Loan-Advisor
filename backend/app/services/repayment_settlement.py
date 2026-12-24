@@ -2,11 +2,11 @@
 import asyncio
 import random
 from datetime import datetime, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from uuid import uuid4
 
 from fastapi import HTTPException
-from sqlalchemy import select, text
+from sqlalchemy import JSON, Date, Uuid, select, text
 from sqlalchemy.exc import DBAPIError
 
 from app import lifecycle, models
@@ -34,7 +34,7 @@ async def settle(db, customer_id, payment, key=None):
             raise
 
 
-async def _settle_once(db, customer_id, payment, key):
+async def _settle_once(db, customer_id, payment, key, *, attempt_id=None):
     method = payment.payment_method.strip()
     ref = payment.payment_reference.strip() if payment.payment_reference is not None else None
     if not method or len(method) > 50 or (ref is not None and (not ref.strip() or len(ref) > 100)):
@@ -67,6 +67,10 @@ async def _settle_once(db, customer_id, payment, key):
     if len(rows) != 1:
         raise HTTPException(409, "Ambiguous EMI schedule")
     row = rows[0]
+    from app.services.payments import Attempt
+    reserved = await db.scalar(select(Attempt.id).where(Attempt.reservation == f"COLLECTION:{row.id}"))
+    if reserved != attempt_id:
+        raise HTTPException(409, "Payment already reserved or the collection has changed.")
     amount = Decimal(str(row.emi_amount))
     if (not amount.is_finite() or amount <= 0 or amount.as_tuple().exponent < -2
             or (not by_id and Decimal(str(payment.amount)) != amount)):
@@ -121,10 +125,53 @@ async def _settle_once(db, customer_id, payment, key):
                 amount=row.payment_amount, payment_reference=row.payment_reference)
 
 
+def _matches_history(rows, tenure):
+    """Each revision adds one paid settlement and replaces only the unpaid suffix."""
+    from app.services.prepayment import snapshot
+
+    revisions = [r for r in rows if r.revision_number is not None]
+    if not revisions:
+        return len(rows) == tenure
+    if len(revisions) != revisions[0].revision_count:
+        return False
+    try:
+        live = snapshot(rows)
+        archived = revisions[0].prior_schedule
+        if not isinstance(archived, list) or len(archived) != tenure:
+            return False
+        paid_prefix = 0
+        for revision in revisions:
+            after, receipt = revision.next_schedule, revision.revision_receipt
+            if (revision.prior_schedule != archived or not isinstance(after, list)
+                    or not isinstance(receipt, dict) or receipt["quote_id"] != revision.quote_id):
+                return False
+            index = next(i for i, item in enumerate(after) if item[0] == receipt["row_id"])
+            if (index < paid_prefix or index >= len(archived) or index >= len(rows)
+                    or after[:index] != archived[:index] or after[index] != live[index]
+                    or rows[index].payment_status != "PAID"
+                    or rows[index].emi_amount is None
+                    or Decimal(str(rows[index].emi_amount)) * 100 != receipt["amount_paise"]):
+                return False
+            paid_prefix = index + 1
+            archived = after
+        return archived == live and all(r.payment_status == "PAID" for r in rows[:paid_prefix])
+    except (KeyError, IndexError, TypeError, ValueError, InvalidOperation, StopIteration):
+        return False
+
+
 async def reconcile(db, loan_id):
     """Single statement snapshot. Never infer bank settlement from local records."""
+    # Attach each revision once, in order. There can never be more revisions
+    # than instalments because each settlement remains in the paid prefix.
     rows = (await db.execute(text("""
-        SELECT l.lifecycle_status, d.status AS payout_status, d.amount,
+        WITH history AS (
+            SELECT quote_id, "before" AS prior_schedule, "after" AS next_schedule,
+                   receipt AS revision_receipt, row_number() OVER (ORDER BY id) AS revision_number,
+                   count(*) OVER () AS revision_count
+            FROM sandbox_schedule_revisions WHERE application_id = :loan_id
+        )
+        SELECT h.*, r.id AS id, r.due_date, r.interest_component, r.outstanding_principal,
+               l.lifecycle_status, d.status AS payout_status, d.amount,
                d.user_id = l.user_id AS owns_payout, a.loan_amount, a.processing_fee,
                a.tenure_months, r.emi_number, r.principal_component, r.emi_amount,
                r.payment_status, r.payment_amount, c.repayment_id AS receipt,
@@ -133,9 +180,11 @@ async def reconcile(db, loan_id):
         LEFT JOIN loan_agreements a ON a.application_id = l.id AND a.user_id = l.user_id
         LEFT JOIN disbursements d ON d.application_id = l.id AND d.status IS DISTINCT FROM 'FAILED'
         LEFT JOIN repayments r ON r.application_id = l.id
+        LEFT JOIN history h ON h.revision_number = r.emi_number
         LEFT JOIN repayment_receipts c ON c.repayment_id = r.id
         WHERE l.id = :loan_id ORDER BY r.emi_number
-    """), {"loan_id": loan_id})).all()
+    """).columns(id=Uuid(), due_date=Date(), prior_schedule=JSON(), next_schedule=JSON(),
+                 revision_receipt=JSON()), {"loan_id": loan_id})).all()
     if not rows:
         raise HTTPException(404, "Application not found")
     first = rows[0]
@@ -150,7 +199,7 @@ async def reconcile(db, loan_id):
         principal = money(first.loan_amount)
         if first.amount is None or money(first.amount) != principal - money(first.processing_fee or 0):
             issues.add("PAYOUT_AMOUNT")
-        if (len(scheduled) != first.tenure_months
+        if (not _matches_history(scheduled, first.tenure_months)
                 or any(r.emi_number != i for i, r in enumerate(scheduled, 1))
                 or sum(money(r.principal_component) for r in scheduled) != principal):
             issues.add("SCHEDULE_MISMATCH")
